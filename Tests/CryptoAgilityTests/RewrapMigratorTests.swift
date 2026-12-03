@@ -1,0 +1,263 @@
+import CryptoKit
+import Foundation
+import XCTest
+@testable import CryptoAgility
+
+final class RewrapMigratorTests: XCTestCase {
+    private var device: Keyring!
+    private var protector: RecordProtector!
+    private let classicalEra = policy([classical], sequence: 1)
+    private let afterKill = policy([hybrid], sequence: 3, floor: .hybridPostQuantum)
+
+    override func setUpWithError() throws {
+        device = try Keyring(ownerID: "device", suites: [hybrid, classical])
+        protector = RecordProtector(keyring: device)
+    }
+
+    /// Seeds `count` classical-era records and returns their content ciphertext by id.
+    @discardableResult
+    private func seed(_ store: InMemoryRecordStore, count: Int) async throws -> [String: Data] {
+        var content: [String: Data] = [:]
+        for index in 0..<count {
+            let record = try protector.protect(Data("note \(index)".utf8), id: "r\(index)", policy: classicalEra)
+            await store.insert(record)
+            content[record.id] = record.sealedContent
+        }
+        return content
+    }
+
+    private func report(_ result: RewrapMigrator.WindowResult, file: StaticString = #filePath, line: UInt = #line) throws -> MigrationReport {
+        guard case .ran(let report) = result else {
+            XCTFail("expected the window to run", file: file, line: line)
+            throw CryptoAgilityError.noWritableSuite
+        }
+        return report
+    }
+
+    // MARK: Records
+
+    func testProtectedRecordReadsBackItsPlaintextUnderEachSuite() throws {
+        for suite in [hybrid, classical] {
+            let record = try protector.protect(Data("hello".utf8), id: "a", policy: policy([suite]))
+            XCTAssertEqual(record.wrap.suite, suite)
+            XCTAssertEqual(try protector.read(record), Data("hello".utf8))
+        }
+    }
+
+    func testAWrapMovedOntoAnotherRecordDoesNotOpen() throws {
+        let a = try protector.protect(Data("a".utf8), id: "a", policy: afterKill)
+        let b = try protector.protect(Data("b".utf8), id: "b", policy: afterKill)
+        let swapped = ProtectedRecord(id: b.id, wrap: a.wrap, sealedContent: b.sealedContent)
+        XCTAssertThrows(.decryptionFailed(hybrid), try protector.read(swapped))
+    }
+
+    func testProtectRefusesWhenThePolicyPermitsNothing() {
+        XCTAssertThrows(.noWritableSuite, try protector.protect(Data(), id: "a", policy: policy([])))
+    }
+
+    // MARK: Migration
+
+    func testFullMigrationMovesEveryWrapAndNeverRewritesContent() async throws {
+        let store = InMemoryRecordStore()
+        let content = try await seed(store, count: 12)
+        let migrator = RewrapMigrator(store: store, protector: protector)
+
+        let r = try report(try await migrator.runWindow(policy: afterKill, budget: 100))
+        XCTAssertEqual(r.target, hybrid)
+        XCTAssertEqual(r.rewrapped, 12)
+        XCTAssertEqual(r.remaining, 0)
+        XCTAssertEqual(r.stopReason, .completed)
+
+        let records = await store.allRecords()
+        XCTAssertEqual(records.count, 12)
+        for record in records {
+            XCTAssertEqual(record.wrap.suite, hybrid)
+            XCTAssertNil(record.pendingWrap)
+            XCTAssertEqual(record.sealedContent, content[record.id], "content ciphertext must be byte-identical")
+            XCTAssertEqual(try protector.read(record), Data("note \(record.id.dropFirst())".utf8))
+        }
+    }
+
+    func testBudgetBoundsEachWindowAndRemainingIsExact() async throws {
+        let store = InMemoryRecordStore()
+        try await seed(store, count: 10)
+        let migrator = RewrapMigrator(store: store, protector: protector)
+
+        let first = try report(try await migrator.runWindow(policy: afterKill, budget: 4))
+        XCTAssertEqual([first.rewrapped, first.remaining], [4, 6])
+        XCTAssertEqual(first.stopReason, .budgetExhausted)
+        let second = try report(try await migrator.runWindow(policy: afterKill, budget: 4))
+        XCTAssertEqual([second.rewrapped, second.remaining], [4, 2])
+        let third = try report(try await migrator.runWindow(policy: afterKill, budget: 4))
+        XCTAssertEqual([third.rewrapped, third.remaining], [2, 0])
+        XCTAssertEqual(third.stopReason, .completed)
+        let onHybrid = await store.allRecords().filter { $0.wrap.suite == hybrid }.count
+        XCTAssertEqual(onHybrid, 10)
+    }
+
+    func testZeroAndNegativeBudgetsChangeNothing() async throws {
+        let store = InMemoryRecordStore()
+        try await seed(store, count: 3)
+        let before = await store.allRecords()
+        let migrator = RewrapMigrator(store: store, protector: protector)
+        for budget in [0, -5, Int.min] {
+            let r = try report(try await migrator.runWindow(policy: afterKill, budget: budget))
+            XCTAssertEqual([r.rewrapped, r.remaining], [0, 3])
+        }
+        let after = await store.allRecords()
+        XCTAssertEqual(after, before)
+    }
+
+    func testEmptyStoreCompletesWithNothingToDo() async throws {
+        let r = try report(try await RewrapMigrator(store: InMemoryRecordStore(), protector: protector).runWindow(policy: afterKill, budget: 10))
+        XCTAssertEqual(r, MigrationReport(target: hybrid))
+    }
+
+    func testPolicyWithNoWritableSuiteThrowsInsteadOfGuessing() async throws {
+        let store = InMemoryRecordStore()
+        try await seed(store, count: 1)
+        let migrator = RewrapMigrator(store: store, protector: protector)
+        await assertThrowsAsync(.noWritableSuite) { try await migrator.runWindow(policy: policy([]), budget: 10) }
+    }
+
+    /// The deliberately broken implementation for the verify-before-write claim: a
+    /// target suite whose `seal` emits garbage. Nothing may be staged or committed,
+    /// and every record must stay readable under its old wrap.
+    func testBrokenTargetSuiteIsCaughtByVerificationAndNothingIsWritten() async throws {
+        let registry = SuiteRegistry([GarbageSealingSuite(), X25519ClassicalSuite()])
+        let keys = try Keyring(ownerID: "device", suites: [hybrid, classical], registry: registry)
+        let brokenProtector = RecordProtector(keyring: keys, registry: registry)
+        let store = InMemoryRecordStore()
+        for index in 0..<3 {
+            await store.insert(try brokenProtector.protect(Data("n\(index)".utf8), id: "r\(index)", policy: classicalEra))
+        }
+        let before = await store.allRecords()
+
+        let r = try report(try await RewrapMigrator(store: store, protector: brokenProtector).runWindow(policy: afterKill, budget: 10))
+        XCTAssertEqual(r.rewrapped, 0)
+        XCTAssertEqual(r.failures, ["r0": .rewrapVerificationFailed(recordID: "r0"), "r1": .rewrapVerificationFailed(recordID: "r1"), "r2": .rewrapVerificationFailed(recordID: "r2")])
+        XCTAssertEqual(r.remaining, 3)
+        let after = await store.allRecords()
+        XCTAssertEqual(after, before)
+        for record in after { XCTAssertNoThrow(try brokenProtector.read(record)) }
+    }
+
+    func testWindowKilledBetweenStageAndCommitIsRecoveredByTheNextWindow() async throws {
+        let inner = InMemoryRecordStore()
+        try await seed(inner, count: 5)
+        let faulty = FaultInjectingStore(inner: inner, failCommits: 2)
+        let migrator = RewrapMigrator(store: faulty, protector: protector)
+
+        let first = try report(try await migrator.runWindow(policy: afterKill, budget: 10))
+        XCTAssertEqual(first.rewrapped, 3)
+        XCTAssertEqual(first.failures, ["r0": .storeFailed(recordID: "r0"), "r1": .storeFailed(recordID: "r1")])
+        let pendingAfterFirst = await inner.allRecords().filter { $0.pendingWrap != nil }.map(\.id)
+        XCTAssertEqual(pendingAfterFirst, ["r0", "r1"])
+
+        let second = try report(try await migrator.runWindow(policy: afterKill, budget: 10))
+        XCTAssertEqual(second.recoveredPending, 2)
+        XCTAssertEqual(second.rewrapped, 0)
+        XCTAssertEqual(second.remaining, 0)
+        for record in await inner.allRecords() {
+            XCTAssertEqual(record.wrap.suite, hybrid)
+            XCTAssertNil(record.pendingWrap)
+            XCTAssertNoThrow(try protector.read(record))
+        }
+    }
+
+    func testPendingWrapThatOpensToADifferentKeyIsDiscardedAndRedone() async throws {
+        let store = InMemoryRecordStore()
+        try await seed(store, count: 1)
+        let bogus = try protector.wrap(SymmetricKey(size: .bits256), recordID: "r0", suite: hybrid)
+        await store.stagePendingWrap(bogus, for: "r0")
+
+        let r = try report(try await RewrapMigrator(store: store, protector: protector).runWindow(policy: afterKill, budget: 10))
+        XCTAssertEqual([r.discardedPending, r.recoveredPending, r.rewrapped], [1, 0, 1])
+        let fetched = await store.record("r0")
+        let record = try XCTUnwrap(fetched)
+        XCTAssertEqual(try protector.read(record), Data("note 0".utf8))
+    }
+
+    func testPendingWrapForAStaleTargetIsDiscarded() async throws {
+        let store = InMemoryRecordStore()
+        let record = try protector.protect(Data("x".utf8), id: "r0", policy: afterKill)
+        await store.insert(record)
+        let dek = try protector.unwrap(record.wrap, recordID: "r0")
+        await store.stagePendingWrap(try protector.wrap(dek, recordID: "r0", suite: classical), for: "r0")
+
+        let r = try report(try await RewrapMigrator(store: store, protector: protector).runWindow(policy: afterKill, budget: 10))
+        XCTAssertEqual([r.discardedPending, r.rewrapped, r.remaining], [1, 0, 0])
+        let stored = await store.record("r0")
+        XCTAssertNil(stored?.pendingWrap)
+        XCTAssertEqual(stored?.wrap.suite, hybrid)
+    }
+
+    func testValidPendingWrapIsLeftAloneWhenTheBudgetIsSpent() async throws {
+        let inner = InMemoryRecordStore()
+        try await seed(inner, count: 1)
+        _ = try await RewrapMigrator(store: FaultInjectingStore(inner: inner, failCommits: 1), protector: protector).runWindow(policy: afterKill, budget: 10)
+        let staged = await inner.record("r0")?.pendingWrap
+        XCTAssertNotNil(staged)
+
+        let r = try report(try await RewrapMigrator(store: inner, protector: protector).runWindow(policy: afterKill, budget: 0))
+        XCTAssertEqual([r.recoveredPending, r.discardedPending, r.remaining], [0, 0, 1])
+        XCTAssertEqual(r.stopReason, .budgetExhausted)
+        let stillStaged = await inner.record("r0")?.pendingWrap
+        XCTAssertEqual(stillStaged, staged)
+    }
+
+    // MARK: Concurrency and cancellation
+
+    func testSecondWindowWhileOneIsSuspendedReturnsAlreadyRunning() async throws {
+        let inner = InMemoryRecordStore()
+        try await seed(inner, count: 4)
+        let gated = GatedStore(inner: inner)
+        let migrator = RewrapMigrator(store: gated, protector: protector)
+        let afterKill = self.afterKill
+
+        let first = Task { try await migrator.runWindow(policy: afterKill, budget: 10) }
+        await gated.waitUntilEntered()
+        let second = try await migrator.runWindow(policy: afterKill, budget: 10)
+        XCTAssertEqual(second, .alreadyRunning)
+
+        await gated.open()
+        let r = try report(try await first.value)
+        XCTAssertEqual(r.rewrapped, 4)
+        // The guard resets afterwards.
+        let third = try report(try await migrator.runWindow(policy: afterKill, budget: 10))
+        XCTAssertEqual(third.rewrapped, 0)
+    }
+
+    func testCancellationStopsTheWindowAndALaterWindowFinishes() async throws {
+        let inner = InMemoryRecordStore()
+        try await seed(inner, count: 10)
+        let migrator = RewrapMigrator(store: CancellingStore(inner: inner, cancelOnFetch: 3), protector: protector)
+        let afterKill = self.afterKill
+
+        let cancelled = try report(try await Task { try await migrator.runWindow(policy: afterKill, budget: 100) }.value)
+        XCTAssertEqual(cancelled.stopReason, .cancelled)
+        XCTAssertEqual(cancelled.rewrapped, 3)
+        XCTAssertEqual(cancelled.unscanned, 7)
+
+        let resumed = try report(try await RewrapMigrator(store: inner, protector: protector).runWindow(policy: afterKill, budget: 100))
+        XCTAssertEqual(resumed.rewrapped, 7)
+        XCTAssertEqual(resumed.stopReason, .completed)
+    }
+
+    // MARK: Key retirement
+
+    func testSuiteBecomesRetirableOnlyOnceNoRecordReferencesIt() async throws {
+        let store = InMemoryRecordStore()
+        try await seed(store, count: 6)
+        let migrator = RewrapMigrator(store: store, protector: protector)
+
+        let before = try await migrator.retirableSuites(policy: afterKill)
+        XCTAssertEqual(before, [])
+        _ = try await migrator.runWindow(policy: afterKill, budget: 3)
+        let midway = try await migrator.retirableSuites(policy: afterKill)
+        XCTAssertEqual(midway, [])
+        _ = try await migrator.runWindow(policy: afterKill, budget: 3)
+        let done = try await migrator.retirableSuites(policy: afterKill)
+        XCTAssertEqual(done, [classical])
+    }
+}

@@ -1,0 +1,259 @@
+import Foundation
+import Synchronization
+
+/// What this device may use *right now*: the result of evaluating the current
+/// manifest against the compiled-in floor, the device's ratchets, the suites this
+/// build can execute, and the clock.
+///
+/// A pure value, so negotiation and envelope code never touch mutable state.
+public struct EffectivePolicy: Sendable, Equatable {
+    public let manifestSequence: UInt64
+    /// `max(compiled floor, highest manifest floor ever accepted)`.
+    public let floor: SecurityClass
+    /// True once the manifest has expired. A stale manifest only ever tightens
+    /// policy: deprecated suites stop being usable, active ones keep working.
+    public let isStale: Bool
+    /// Suites usable for new seals and inbound messages, most preferred first.
+    /// Every active suite ranks above every deprecated one.
+    public let ranking: [SuiteID]
+
+    public init(manifestSequence: UInt64, floor: SecurityClass, isStale: Bool, ranking: [SuiteID]) {
+        self.manifestSequence = manifestSequence
+        self.floor = floor
+        self.isStale = isStale
+        self.ranking = ranking
+    }
+
+    public func permits(_ suite: SuiteID) -> Bool { ranking.contains(suite) }
+
+    /// The suite new data should be written with, if any.
+    public var preferred: SuiteID? { ranking.first }
+
+    /// Default-deny evaluation. A suite is usable only if the manifest lists it, this
+    /// build registers it, it isn't killed or tombstoned, its class meets the floor,
+    /// and (if deprecated) its sunset hasn't passed and the manifest isn't stale.
+    /// If the manifest lists a suite twice, the first entry wins.
+    public static func evaluate(
+        manifest: SuiteManifest,
+        floor: SecurityClass,
+        tombstones: Set<SuiteID>,
+        registry: SuiteRegistry,
+        now: Date
+    ) -> EffectivePolicy {
+        let stale = now >= manifest.expiresAt
+        var seen = Set<SuiteID>()
+        var active: [SuiteID] = []
+        var deprecated: [SuiteID] = []
+        for entry in manifest.entries {
+            guard seen.insert(entry.suite).inserted else { continue }
+            guard let suite = registry.suite(entry.suite) else { continue }
+            guard !tombstones.contains(entry.suite), suite.securityClass >= floor else { continue }
+            switch entry.status {
+            case .active:
+                active.append(entry.suite)
+            case .deprecated(let sunset):
+                if !stale && now < sunset { deprecated.append(entry.suite) }
+            case .killed:
+                continue
+            }
+        }
+        return EffectivePolicy(
+            manifestSequence: manifest.sequence,
+            floor: floor,
+            isStale: stale,
+            ranking: active + deprecated
+        )
+    }
+}
+
+/// What a device must remember between launches for rollback protection and the
+/// two one-way ratchets.
+public struct PolicyState: Codable, Sendable, Equatable {
+    public var manifest: SignedManifest
+    /// Every suite any accepted manifest has ever killed.
+    public var tombstones: Set<SuiteID>
+    /// The highest `minimumClass` any accepted manifest has ever declared.
+    public var floor: SecurityClass
+
+    public init(manifest: SignedManifest, tombstones: Set<SuiteID>, floor: SecurityClass) {
+        self.manifest = manifest
+        self.tombstones = tombstones
+        self.floor = floor
+    }
+}
+
+/// Persistence for ``PolicyState``. Synchronous on purpose: ``PolicyEngine`` never
+/// suspends while it holds a decision, so two concurrent `accept` calls can't
+/// interleave and persist an older manifest over a newer one.
+///
+/// In an app, back this with the Keychain. Rollback protection is only as durable as
+/// this store: if it is wiped, the device falls back to the compiled baseline.
+public protocol PolicyStateStore: Sendable {
+    func load() throws -> PolicyState?
+    func save(_ state: PolicyState) throws
+}
+
+public final class InMemoryPolicyStateStore: PolicyStateStore {
+    private let storage: Mutex<PolicyState?>
+
+    public init(_ initial: PolicyState? = nil) {
+        storage = Mutex(initial)
+    }
+
+    public func load() throws -> PolicyState? { storage.withLock { $0 } }
+    public func save(_ state: PolicyState) throws { storage.withLock { $0 = state } }
+}
+
+/// Owns the device's view of the server's cipher-suite policy.
+///
+/// Guarantees, each covered by tests:
+/// - A manifest is applied only if both its Ed25519 and ML-DSA-65 signatures verify
+///   against one pinned ``ManifestTrustAnchor``.
+/// - Sequence numbers never go backwards (rollback), and a second, different
+///   manifest with the current sequence is rejected (equivocation).
+/// - **Kills are permanent** and **the floor only rises**. A validly signed manifest
+///   that tries to revive a killed suite or lower the floor is still applied for
+///   everything else, and the loosening is ignored and reported.
+/// - No method suspends, so concurrent callers are serialised by the actor without
+///   reentrancy windows.
+public actor PolicyEngine {
+    public enum Loosening: Hashable, Sendable {
+        case floorLowered(ratchet: SecurityClass, offered: SecurityClass)
+        case killRevoked(SuiteID)
+    }
+
+    public enum AcceptOutcome: Equatable, Sendable {
+        /// The manifest is now current. `ignored` lists any attempted loosening the
+        /// ratchets refused; report it, because a validly signed manifest asking for
+        /// it means the signing pipeline is misbehaving or compromised.
+        case applied(sequence: UInt64, ignored: Set<Loosening>)
+        /// Byte-identical to the current manifest; nothing changed.
+        case alreadyCurrent
+    }
+
+    private let anchors: [ManifestTrustAnchor]
+    private let registry: SuiteRegistry
+    private let compiledFloor: SecurityClass
+    private let store: any PolicyStateStore
+    private let allowedClockSkew: TimeInterval
+    private let clock: @Sendable () -> Date
+
+    private var state: PolicyState
+    private var current: SuiteManifest
+
+    /// - Parameters:
+    ///   - trustAnchors: Pinned signing identities. A manifest must verify fully
+    ///     against at least one; list two to rotate signing keys without a release.
+    ///   - baseline: The signed manifest compiled into this build. It is trusted even
+    ///     if it has expired (the app must work offline), but an expired baseline
+    ///     evaluates as stale and therefore strict.
+    ///   - compiledFloor: The weakest class this build will ever use, whatever any
+    ///     manifest says.
+    ///   - store: Where state survives relaunches. A stored state that fails
+    ///     signature verification or can't be loaded is discarded.
+    public init(
+        trustAnchors: [ManifestTrustAnchor],
+        baseline: SignedManifest,
+        compiledFloor: SecurityClass,
+        registry: SuiteRegistry = .standard,
+        store: any PolicyStateStore,
+        allowedClockSkew: TimeInterval = 300,
+        clock: @escaping @Sendable () -> Date = { Date() }
+    ) throws {
+        let baselineManifest = try Self.verifiedDecode(baseline, anchors: trustAnchors)
+        var chosenState = PolicyState(
+            manifest: baseline,
+            tombstones: Self.kills(in: baselineManifest),
+            floor: baselineManifest.minimumClass
+        )
+        var chosenManifest = baselineManifest
+
+        if let stored = try? store.load(),
+           let storedManifest = try? Self.verifiedDecode(stored.manifest, anchors: trustAnchors)
+        {
+            chosenState.tombstones.formUnion(stored.tombstones)
+            chosenState.floor = max(chosenState.floor, stored.floor)
+            if storedManifest.sequence >= baselineManifest.sequence {
+                chosenState.manifest = stored.manifest
+                chosenManifest = storedManifest
+            }
+        }
+
+        try store.save(chosenState)
+
+        self.anchors = trustAnchors
+        self.registry = registry
+        self.compiledFloor = compiledFloor
+        self.store = store
+        self.allowedClockSkew = allowedClockSkew.isFinite ? max(0, allowedClockSkew) : 0
+        self.clock = clock
+        self.state = chosenState
+        self.current = chosenManifest
+    }
+
+    public var currentManifest: SuiteManifest { current }
+    public var tombstones: Set<SuiteID> { state.tombstones }
+    public var effectiveFloor: SecurityClass { max(compiledFloor, state.floor) }
+
+    public func effectivePolicy() -> EffectivePolicy {
+        EffectivePolicy.evaluate(
+            manifest: current,
+            floor: effectiveFloor,
+            tombstones: state.tombstones,
+            registry: registry,
+            now: clock()
+        )
+    }
+
+    /// Verifies, validates and (if newer) applies a manifest from the server.
+    public func accept(_ signed: SignedManifest) throws -> AcceptOutcome {
+        let offered = try Self.verifiedDecode(signed, anchors: anchors)
+
+        if offered.sequence < current.sequence {
+            throw CryptoAgilityError.manifestRollback(current: current.sequence, offered: offered.sequence)
+        }
+        if offered.sequence == current.sequence {
+            guard signed.payload == state.manifest.payload else {
+                throw CryptoAgilityError.manifestConflict(sequence: offered.sequence)
+            }
+            return .alreadyCurrent
+        }
+
+        let now = clock()
+        guard offered.expiresAt > offered.issuedAt else { throw CryptoAgilityError.manifestMalformed }
+        guard offered.issuedAt <= now.addingTimeInterval(allowedClockSkew) else {
+            throw CryptoAgilityError.manifestNotYetValid
+        }
+        guard offered.expiresAt > now else { throw CryptoAgilityError.manifestExpired }
+
+        var ignored = Set<Loosening>()
+        if offered.minimumClass < state.floor {
+            ignored.insert(.floorLowered(ratchet: state.floor, offered: offered.minimumClass))
+        }
+        for entry in offered.entries where state.tombstones.contains(entry.suite) {
+            if entry.status != .killed { ignored.insert(.killRevoked(entry.suite)) }
+        }
+
+        let next = PolicyState(
+            manifest: signed,
+            tombstones: state.tombstones.union(Self.kills(in: offered)),
+            floor: max(state.floor, offered.minimumClass)
+        )
+        // Persist first: if saving fails, memory and disk still agree on the old state.
+        try store.save(next)
+        state = next
+        current = offered
+        return .applied(sequence: offered.sequence, ignored: ignored)
+    }
+
+    private static func verifiedDecode(_ signed: SignedManifest, anchors: [ManifestTrustAnchor]) throws -> SuiteManifest {
+        guard anchors.contains(where: { $0.verifies(signed) }) else {
+            throw CryptoAgilityError.manifestSignatureInvalid
+        }
+        return try ManifestCodec.decode(signed.payload)
+    }
+
+    private static func kills(in manifest: SuiteManifest) -> Set<SuiteID> {
+        Set(manifest.entries.filter { $0.status == .killed }.map(\.suite))
+    }
+}

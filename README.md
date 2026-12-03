@@ -1,0 +1,137 @@
+# CryptoAgility
+
+**Kill a cipher suite on every device, and move stored data off it, without shipping an App Store release.**
+
+A Swift package for iOS 26+ that treats "which cryptography does this app use?" as server-controlled, signed, downgrade-resistant policy instead of a constant compiled into the binary. It ships a hybrid post-quantum suite (X-Wing: ML-KEM-768 + X25519, via CryptoKit) and a classical one, and shows the whole lifecycle: negotiate, deprecate, kill, re-wrap data at rest, retire the old key.
+
+> Demo app: (added after the companion repo is pushed — see below)
+
+## Why this matters now
+
+On 30 November 2026 Anthropic published four theoretical papers on lattice cryptography, found with unreleased Claude models. One describes a quantum algorithm against the problems behind ML-KEM and ML-DSA, the NIST post-quantum standards. Reviewers call it "galactic": at real key sizes it is far slower than existing attacks, and Anthropic says it has no practical consequence for today's systems ([Fortune](https://fortune.com/2026/12/01/elon-musk-rsa-encryption-rumor-anthropic-claude-post-quantum-lattice-cryptography/), [Tenable FAQ](https://www.tenable.com/blog/anthropics-lattice-cryptography-papers-what-they-mean-for-post-quantum-security)). On 2 December the NSA nonetheless advised national-security systems to [accelerate the move to post-quantum cryptography](https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/nsa-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/).
+
+The cryptographers [Fortune interviewed](https://fortune.com/2026/12/02/days-after-anthropics-cryptography-breakthrough-the-nsa-urges-national-security-systems-to-speed-up-quantum-safe-upgrades/) gave two pieces of practical advice: use **hybrid** schemes, so security doesn't rest on one mathematical assumption, and make systems **easy to update**, so the cryptography can change quickly. For a mobile app the second one is the hard part. A server can switch algorithms in an afternoon. An app's algorithm ships inside a binary that some users won't update for months.
+
+This package is the client-side architecture for both pieces of advice. The decision about *which* suite to use moves out of the binary into a signed manifest. The binary keeps only the guardrails a compromised server must not be able to remove.
+
+## How it fits together
+
+```mermaid
+flowchart LR
+    M["SignedManifest<br/>Ed25519 + ML-DSA-65"] --> E["PolicyEngine<br/>rollback check, ratchets"]
+    E --> P["EffectivePolicy<br/>(pure value)"]
+    P --> S["EnvelopeSealer / EnvelopeOpener<br/>messages in transit"]
+    P --> R["RecordProtector / RewrapMigrator<br/>data at rest"]
+    REG["SuiteRegistry<br/>what this binary can run"] --> P
+```
+
+| Type | Responsibility |
+|---|---|
+| `CipherSuite`, `XWingHybridSuite`, `X25519ClassicalSuite`, `SuiteRegistry` | One versioned way to seal to a public key (HPKE, RFC 9180). The registry is the set this binary can execute. |
+| `SuiteManifest`, `SignedManifest`, `ManifestTrustAnchor`, `ManifestSigner` | The server's policy: ranked suites with `active` / `deprecated(sunset:)` / `killed` status, a minimum security class, a sequence number and an expiry. Signed twice. |
+| `PolicyEngine` (actor) | Verifies and applies manifests, persists state, enforces the rollback check and the two ratchets. |
+| `EffectivePolicy` | What the device may use right now, as a pure value. Default deny. |
+| `KeyBundle`, `Keyring`, `Envelope`, `EnvelopeSealer`, `EnvelopeOpener` | Negotiation and sealing for messages, with the negotiation transcript bound into HPKE. |
+| `ProtectedRecord`, `RecordProtector`, `RecordStore`, `RewrapMigrator` (actor) | Data at rest as a two-level key hierarchy, migrated in bounded, resumable background windows. |
+| `CryptoAgilityUI` | The demo's lab screens (`AgilityLabView`) and the scripted scenario that drives them (`LabScenario`). Optional; the core module has no UI dependency. |
+
+## What it guarantees, and the test that proves each
+
+| Guarantee | Test |
+|---|---|
+| A manifest is applied only if **both** its Ed25519 and its ML-DSA-65 signature verify against the same pinned anchor. One genuine signature plus one forged one is rejected, in both directions. | `testManifestWithOnlyOneGenuineSignatureIsRejectedEitherWay` |
+| Signatures are domain-separated: a signature over the bare payload, without the context string, doesn't verify. | `testSignaturesOverTheBarePayloadWithoutTheContextDoNotVerify` |
+| Sequence numbers never go backwards, across relaunches too, and a second manifest with the current sequence is rejected. | `testLowerSequenceIsRejectedAsRollback`, `testStateSurvivesRelaunchIncludingRollbackProtectionAndTombstones`, `testByteIdenticalReplayIsANoOpButADifferentManifestWithTheSameSequenceIsRejected` |
+| **Kills are permanent.** A validly signed manifest that revives a killed suite is applied for everything else; the revival is ignored and reported. | `testKillIsPermanentEvenAgainstAValidlySignedRevival` |
+| **The floor only rises**, and the compiled-in floor beats any manifest. | `testFloorOnlyRises`, `testCompiledFloorOverridesAPermissiveManifest` |
+| A stale (expired) manifest only tightens policy: deprecated suites stop working, active ones keep working, so an offline app never bricks. | `testStaleManifestDropsDeprecatedSuitesButKeepsActiveOnes`, `testExpiredBaselineIsTrustedButEvaluatesAsStale` |
+| Concurrent `accept` calls can't persist an older manifest over a newer one. | `testConcurrentAcceptsNeverPersistAnOlderManifestOverANewerOne` |
+| A man-in-the-middle who strips the hybrid key from the recipient's bundle is detected, even if they also forge the digest field. | `testStrippingTheHybridKeyFromTheBundleInTransitIsDetected`, `testStrippingAndForgingTheDigestFieldStillFailsBecauseTheDigestIsInTheKeySchedule` |
+| Editing the sender's supported list, manifest sequence or suite label in transit makes decryption fail. | `testEditingTheSendersSupportedListInTransitFailsDecryption`, `testEditingTheManifestSequenceInTransitFailsDecryption`, `testRelabellingTheSuiteFailsDecryption` |
+| A sender that leaves the bundle digest out of the transcript is rejected (the deliberately broken sender). | `testASenderThatOmitsTheBundleDigestFromTheTranscriptIsRejected` |
+| Under the same manifest, a sender that picks a weaker suite than both sides support is rejected. | `testSenderChoosingAWeakerSuiteUnderTheSameManifestIsRejected` |
+| The recipient enforces its own policy: a killed suite is rejected even when the cryptography is valid. | `testRecipientRejectsASuiteItsPolicyKilledEvenIfTheCryptoIsValid` |
+| The hybrid suite really is X-Wing: 1216-byte public keys and 1120-byte encapsulations (ML-KEM-768 plus X25519), against 32 and 32 for the classical suite. | `testHybridSuiteCarriesMLKEM768SizedKeysAndEncapsulations` |
+| Migration never rewrites content ciphertext. Structurally, `RecordStore` has no method that could; behaviourally, the bytes are compared after migration. | `testFullMigrationMovesEveryWrapAndNeverRewritesContent` |
+| Every re-wrap is verified before it is written. A target suite that emits garbage (the deliberately broken suite) causes zero writes, and every record stays readable. | `testBrokenTargetSuiteIsCaughtByVerificationAndNothingIsWritten` |
+| A window killed between its two writes is finished by the next one; a corrupt or stale pending wrap is discarded and redone. | `testWindowKilledBetweenStageAndCommitIsRecoveredByTheNextWindow`, `testPendingWrapThatOpensToADifferentKeyIsDiscardedAndRedone`, `testPendingWrapForAStaleTargetIsDiscarded` |
+| Only one migration window runs at a time; a second call while one is suspended mid-window returns `.alreadyRunning`. | `testSecondWindowWhileOneIsSuspendedReturnsAlreadyRunning` |
+| Cancellation (a `BGProcessingTask` expiring) stops the window; a later window finishes the job. | `testCancellationStopsTheWindowAndALaterWindowFinishes` |
+| An old key is reported safe to destroy only once no record references it. | `testSuiteBecomesRetirableOnlyOnceNoRecordReferencesIt` |
+
+## Design decisions and the alternatives I rejected
+
+**Hybrid by default, not post-quantum only.** X-Wing combines ML-KEM-768 with X25519, so an attacker has to break both. A pure ML-KEM suite would put the whole app on the one assumption this week's papers poked at. Classical-only suites stay registered for interoperability and existing data, and the demo shows them being killed.
+
+**Two signatures on the manifest, both required.** The manifest decides which cryptography every device uses, so it is the highest-value target in the system. It is signed with Ed25519 *and* ML-DSA-65, and a device needs both to verify. Accepting either one would make the manifest only as strong as the weaker scheme.
+
+**Verify the exact bytes, then parse those bytes.** The signature covers the transported payload. There is no canonical re-encoding step, so there is no parser-differential or canonicalisation bug to exploit.
+
+**Two one-way ratchets: kills are permanent, the floor only rises.** Once a device has seen a suite killed or the floor raised, no later manifest can undo it, even one signed with the real keys. The cost is real: reversing a kill means minting a new suite id or shipping a binary. I accepted that because by the time you kill a suite, devices have re-wrapped data and may have destroyed keys. And because it caps the damage a stolen signing key can do on devices that have already seen the kill: that key can no longer bring the suite back.
+
+**A stale manifest tightens policy and never bricks the app.** Expiry exists to defeat freeze attacks (holding a device on an old manifest). Blocking all crypto on expiry would turn a network outage into a hard failure, so instead deprecated suites stop working and active suites carry on.
+
+**Bind the negotiation into the HPKE key schedule.** The suite, the sender's manifest sequence, the sender's supported list and the recipient's bundle digest all go into HPKE's `info`. If an attacker changes any of them, decryption fails; no separate MAC or signature over the offer is needed. On top of that, when both sides evaluated the same manifest, the recipient recomputes which suite the sender *should* have picked and rejects anything weaker. I rejected running that check across different manifests: a sender on an older manifest can legitimately rank suites differently. In that case the message is accepted only if the recipient's own policy permits the suite, and it comes back with an advisory.
+
+**Re-wrap the 32-byte key, not the data.** Each record's content is encrypted once with a random AES-256-GCM key, and only that key is sealed with a suite. Changing suites costs one KEM operation per record, however large the record is. Rejected: re-encrypting content, which is slow, battery-hungry and risks corrupting data in a background task.
+
+**Two writes per record, verified first.** Unwrap, re-wrap, check the new wrap opens to the same key, stage it, commit it. A window that dies between stage and commit leaves a verified pending wrap that the next window commits.
+
+**A synchronous policy store.** `PolicyEngine` never suspends while making a decision, so the actor serialises every `accept`. With an async store, two accepts could interleave across `await` and persist an older manifest over a newer one. Keychain calls are synchronous anyway.
+
+**Single-flight migration.** A second `runWindow` while one is running returns `.alreadyRunning` instead of queueing, so `BGProcessingTask` launches that overlap can't double-process records.
+
+## Limits (read these before using it)
+
+- **Not audited.** CryptoKit provides every primitive (HPKE, X-Wing, ML-DSA, Ed25519, AES-GCM). This package is policy and protocol glue around them, and it hasn't had an independent cryptographic review.
+- **"No App Store release" applies to suites already in the binary.** A manifest can rank, deprecate and kill suites the binary registers; it can't add new code. Today CryptoKit exposes one hybrid HPKE KEM (X-Wing), so if X-Wing itself had to be killed, its replacement would need an app update. The architecture makes that update one new `CipherSuite` type plus a manifest change.
+- **No forward secrecy, no sender authentication.** Envelopes are single-shot HPKE base mode to a recipient's static key. Anyone can seal to a recipient, and a stolen recipient private key opens every past message sealed to it. Use this to choose suites for something like a key-establishment or ratcheting protocol, not as a messaging protocol by itself.
+- **No replay protection for envelopes.** Track message ids at the application layer.
+- **Bundle authenticity is your identity layer's job.** The library detects a bundle altered in transit (the digest is bound into every envelope), but it can't tell you a bundle belongs to who it claims.
+- **The device clock is trusted** for manifest expiry and deprecation sunsets. Winding the clock back can stretch a deprecated suite's life. It can't revive a killed suite or lower the floor.
+- **Rollback protection is only as durable as `PolicyStateStore`.** The package ships an in-memory store. In an app, use the Keychain. If the state is wiped, the device falls back to the compiled baseline's sequence (tombstones from the baseline survive; later ones don't).
+- **A stolen signing key can still do damage.** It can kill suites (denial of service) and re-rank suites that are still permitted. It can't revive a kill or lower the floor on a device that has already seen them.
+- **Keys aren't persisted or zeroised.** `SuitePrivateKey` is plain `Data` in memory. Store it in the Keychain, ideally wrapped by a Secure Enclave key.
+- **Each migration window reads every record** to report an exact `remaining` count. That's fine for thousands of records. For millions, add a "needs migration" index to your store.
+
+## Using it
+
+```swift
+.package(url: "https://github.com/rajatslakhina/crypto-agile-pq-key-exchange-kit.git", from: "1.0.0")
+```
+
+```swift
+import CryptoAgility
+
+// Compiled into the app: the signing identity and a baseline manifest.
+let engine = try PolicyEngine(
+    trustAnchors: [try ManifestTrustAnchor(ed25519PublicKey: ed25519Key, mldsa65PublicKey: mldsaKey)],
+    baseline: bundledManifest,
+    compiledFloor: .classical,
+    store: keychainBackedStore            // your PolicyStateStore
+)
+
+// When the server publishes a new manifest:
+_ = try await engine.accept(downloadedManifest)
+let policy = await engine.effectivePolicy()
+
+// Sending:
+let envelope = try EnvelopeSealer().seal(message, to: recipientBundle, policy: policy)
+// Receiving:
+let opened = try EnvelopeOpener().open(envelope, with: myKeyring, policy: policy)
+
+// Data at rest, from a BGProcessingTask:
+let migrator = RewrapMigrator(store: myRecordStore, protector: RecordProtector(keyring: deviceKeyring))
+let window = Task { try await migrator.runWindow(policy: policy, budget: 200) }
+task.expirationHandler = { window.cancel() }
+```
+
+## Verification
+
+- `swift build -Xswiftc -warnings-as-errors` and `swift test -Xswiftc -warnings-as-errors` on a clean tree: **82 tests, 0 failures** (77 in `CryptoAgilityTests`, 5 in `CryptoAgilityUITests`). Run locally with Xcode 27.2 / Swift 6.4.2 on macOS 27.2.
+- `xcodebuild -scheme CryptoAgility-Package -destination 'generic/platform=iOS Simulator' build` succeeds.
+- CI: (filled in after the first CI run)
+
+## License
+
+MIT

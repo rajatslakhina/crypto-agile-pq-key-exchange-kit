@@ -1,0 +1,181 @@
+import CryptoKit
+import Foundation
+
+public struct MigrationReport: Sendable, Equatable {
+    public enum StopReason: Sendable, Equatable {
+        /// Every record was scanned.
+        case completed
+        /// The window's work budget ran out; the rest of the store was still scanned
+        /// so `remaining` is exact.
+        case budgetExhausted
+        /// The task was cancelled (for example by a `BGProcessingTask` expiration
+        /// handler). Scanning stopped at once; see `unscanned`.
+        case cancelled
+    }
+
+    /// The suite records are being moved to: the policy's preferred suite.
+    public let target: SuiteID
+    public var rewrapped = 0
+    /// Interrupted re-wraps from an earlier window that verified and were committed.
+    public var recoveredPending = 0
+    /// Interrupted re-wraps that failed verification or targeted a stale suite.
+    public var discardedPending = 0
+    /// Records whose re-wrap failed this window. They keep their old wrap and stay readable.
+    public var failures: [String: CryptoAgilityError] = [:]
+    /// Scanned records that are still not on `target` (includes `failures`).
+    public var remaining = 0
+    /// Records this window never looked at (non-zero only when cancelled).
+    public var unscanned = 0
+    public var stopReason: StopReason = .completed
+
+    public init(target: SuiteID) {
+        self.target = target
+    }
+}
+
+/// Moves every record's DEK wrap onto the policy's preferred suite, in bounded,
+/// resumable windows sized for `BGProcessingTask`.
+///
+/// Per record it unwraps the DEK, wraps it under the target suite, **verifies the new
+/// wrap opens to the same DEK**, stages it, then commits it. A window that stops
+/// between stage and commit leaves a pending wrap the next window verifies and
+/// commits (or discards). Content ciphertext is never rewritten; ``RecordStore`` has
+/// no method that could.
+///
+/// Only one window runs at a time. A second call while one is in flight returns
+/// ``WindowResult/alreadyRunning`` instead of interleaving with it across `await`s.
+public actor RewrapMigrator {
+    public enum WindowResult: Sendable, Equatable {
+        case ran(MigrationReport)
+        case alreadyRunning
+    }
+
+    private let store: any RecordStore
+    private let protector: RecordProtector
+    private var isRunning = false
+
+    public init(store: any RecordStore, protector: RecordProtector) {
+        self.store = store
+        self.protector = protector
+    }
+
+    /// Runs one window.
+    /// - Parameter budget: Maximum units of work (one re-wrap attempt or one pending
+    ///   recovery each). Negative values are treated as zero.
+    public func runWindow(policy: EffectivePolicy, budget: Int) async throws -> WindowResult {
+        guard !isRunning else { return .alreadyRunning }
+        isRunning = true
+        defer { isRunning = false }
+
+        guard let target = policy.ranking.first(where: { protector.keyring.privateKey(for: $0) != nil }) else {
+            throw CryptoAgilityError.noWritableSuite
+        }
+        let budget = max(0, budget)
+        var report = MigrationReport(target: target)
+        var work = 0
+
+        let ids = try await store.recordIDs()
+        for (index, id) in ids.enumerated() {
+            if Task.isCancelled {
+                report.stopReason = .cancelled
+                // `index` < `ids.count`, so this subtraction cannot go negative.
+                report.unscanned = ids.count - index
+                return .ran(report)
+            }
+            guard var record = try await store.record(id) else { continue }
+
+            if let pending = record.pendingWrap {
+                if pending.suite == target {
+                    guard work < budget else {
+                        // Leave the pending wrap for a later window; don't spend
+                        // verification work this window can't commit.
+                        report.stopReason = .budgetExhausted
+                        if record.wrap.suite != target { report.remaining += 1 }
+                        continue
+                    }
+                    if pendingIsValid(pending, for: record) {
+                        do {
+                            try await store.commitPendingWrap(for: id)
+                            report.recoveredPending += 1
+                        } catch {
+                            report.failures[id] = .storeFailed(recordID: id)
+                            report.remaining += 1
+                        }
+                        work += 1
+                        continue
+                    }
+                }
+                try await store.discardPendingWrap(for: id)
+                report.discardedPending += 1
+                record.pendingWrap = nil
+            }
+
+            guard record.wrap.suite != target else { continue }
+            guard work < budget else {
+                report.stopReason = .budgetExhausted
+                report.remaining += 1
+                continue
+            }
+            work += 1
+
+            let newWrap: WrappedKey
+            do {
+                newWrap = try rewrap(record, to: target)
+            } catch let error as CryptoAgilityError {
+                report.failures[id] = error
+                report.remaining += 1
+                continue
+            } catch {
+                report.failures[id] = .rewrapVerificationFailed(recordID: id)
+                report.remaining += 1
+                continue
+            }
+            do {
+                try await store.stagePendingWrap(newWrap, for: id)
+                try await store.commitPendingWrap(for: id)
+                report.rewrapped += 1
+            } catch {
+                // Whatever was written is either nothing or a verified pending wrap,
+                // which the next window commits.
+                report.failures[id] = .storeFailed(recordID: id)
+                report.remaining += 1
+            }
+        }
+        return .ran(report)
+    }
+
+    /// Suites the keyring holds a key for that the policy no longer permits and that
+    /// no record (current or pending wrap) references. Their private keys can be destroyed.
+    public func retirableSuites(policy: EffectivePolicy) async throws -> Set<SuiteID> {
+        var candidates = protector.keyring.suites.subtracting(policy.ranking)
+        for id in try await store.recordIDs() {
+            guard let record = try await store.record(id) else { continue }
+            candidates.remove(record.wrap.suite)
+            if let pending = record.pendingWrap { candidates.remove(pending.suite) }
+        }
+        return candidates
+    }
+
+    private func rewrap(_ record: ProtectedRecord, to target: SuiteID) throws -> WrappedKey {
+        let dek = try protector.unwrap(record.wrap, recordID: record.id)
+        let newWrap = try protector.wrap(dek, recordID: record.id, suite: target)
+        // Verify before anything is written: the new wrap must open to the same DEK.
+        guard let reopened = try? protector.unwrap(newWrap, recordID: record.id),
+              Self.bytes(reopened) == Self.bytes(dek)
+        else {
+            throw CryptoAgilityError.rewrapVerificationFailed(recordID: record.id)
+        }
+        return newWrap
+    }
+
+    private func pendingIsValid(_ pending: WrappedKey, for record: ProtectedRecord) -> Bool {
+        guard let current = try? protector.unwrap(record.wrap, recordID: record.id),
+              let staged = try? protector.unwrap(pending, recordID: record.id)
+        else { return false }
+        return Self.bytes(current) == Self.bytes(staged)
+    }
+
+    private static func bytes(_ key: SymmetricKey) -> Data {
+        key.withUnsafeBytes { Data($0) }
+    }
+}

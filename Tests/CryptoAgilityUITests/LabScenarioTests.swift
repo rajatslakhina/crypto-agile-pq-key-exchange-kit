@@ -1,0 +1,79 @@
+import CryptoAgility
+import CryptoAgilityUI
+import XCTest
+
+/// The demo's screens are driven entirely by `LabScenario`; these tests pin what each
+/// screen claims, by running the same code the app runs.
+final class LabScenarioTests: XCTestCase {
+    private func row(_ rows: [LabRow], _ id: String, file: StaticString = #filePath, line: UInt = #line) throws -> LabRow {
+        try XCTUnwrap(rows.first { $0.id == id }, "missing row \(id)", file: file, line: line)
+    }
+
+    func testNegotiationMatrixShowsTheMigrationStoryEndToEnd() async throws {
+        let rows = try await LabScenario(configuration: LabConfiguration()).negotiationRows()
+        XCTAssertEqual(rows.count, 7)
+
+        XCTAssertEqual(try row(rows, "current-0").verdict, .delivered)
+        XCTAssertTrue(try row(rows, "current-0").detail.contains("classical"))
+        for id in ["current-1", "current-2"] {
+            XCTAssertEqual(try row(rows, id).verdict, .delivered)
+            XCTAssertTrue(try row(rows, id).detail.contains("X-Wing"), id)
+        }
+        XCTAssertEqual(try row(rows, "legacy-0").verdict, .delivered)
+        XCTAssertEqual(try row(rows, "legacy-1").verdict, .delivered)
+        XCTAssertEqual(try row(rows, "legacy-2").verdict, .refused)
+        XCTAssertTrue(try row(rows, "legacy-2").detail.contains("no acceptable suite"))
+        XCTAssertEqual(try row(rows, "legacy-stale").verdict, .blocked)
+        XCTAssertTrue(try row(rows, "legacy-stale").detail.contains("not permitted"))
+    }
+
+    func testEveryAttackIsBlockedForTheReasonTheScreenStates() async throws {
+        let rows = try await LabScenario(configuration: LabConfiguration()).attackRows()
+        XCTAssertEqual(rows.count, 8)
+        XCTAssertTrue(rows.allSatisfy { $0.verdict == .blocked }, rows.map(\.detail).joined(separator: "\n"))
+        let expected: [String: String] = [
+            "strip": "bundle digest mismatch",
+            "strip-forge": "decryption failed",
+            "downgrade": "downgrade detected",
+            "rollback": "rollback rejected",
+            "revive": "loosening(s) ignored",
+            "forge-pq": "both signatures are required",
+            "forge-classical": "both signatures are required",
+            "tamper": "both signatures are required",
+        ]
+        for (id, phrase) in expected {
+            let detail = try row(rows, id).detail
+            XCTAssertTrue(detail.contains(phrase), "\(id): \(detail)")
+        }
+    }
+
+    func testBackgroundWindowsMigrateEveryRecordWithoutTouchingContent() async throws {
+        let scenario = try LabScenario(configuration: LabConfiguration(recordCount: 12, windowBudget: 5))
+        let start = try await scenario.migrationSnapshot()
+        XCTAssertEqual([start.total, start.onClassical, start.onHybrid, start.readable], [12, 12, 0, 12])
+        XCTAssertEqual(start.retirable, [])
+
+        var rewrapped: [Int] = []
+        for _ in 0..<3 {
+            let report = try await scenario.runWindow()
+            rewrapped.append(report?.rewrapped ?? -1)
+        }
+        XCTAssertEqual(rewrapped, [5, 5, 2])
+
+        let end = try await scenario.migrationSnapshot()
+        XCTAssertEqual([end.onHybrid, end.onClassical, end.pending, end.contentChanged, end.readable, end.windowsRun], [12, 0, 0, 0, 12, 3])
+        XCTAssertEqual(end.retirable, [X25519ClassicalSuite.id])
+    }
+
+    func testCompiledHybridFloorMakesTheCurrentAppRefuseClassicalOnlyManifests() async throws {
+        let rows = try await LabScenario(configuration: LabConfiguration(compiledFloor: .hybridPostQuantum)).negotiationRows()
+        XCTAssertEqual(try row(rows, "current-0").verdict, .refused)
+        XCTAssertEqual(try row(rows, "current-1").verdict, .delivered)
+    }
+
+    func testConfigurationClampsNegativeCountsToZero() {
+        let configuration = LabConfiguration(recordCount: -3, windowBudget: Int.min)
+        XCTAssertEqual(configuration.recordCount, 0)
+        XCTAssertEqual(configuration.windowBudget, 0)
+    }
+}

@@ -1,0 +1,379 @@
+import CryptoAgility
+import CryptoKit
+import Foundation
+
+/// Compiled-in settings an app hands to the lab. The demo app owns these values.
+public struct LabConfiguration: Sendable, Equatable {
+    /// The weakest class this build will ever use, whatever a manifest says.
+    public var compiledFloor: SecurityClass
+    /// How many stored records to create under the classical suite before the kill.
+    public var recordCount: Int
+    /// Work units per simulated background window.
+    public var windowBudget: Int
+
+    public init(compiledFloor: SecurityClass = .classical, recordCount: Int = 120, windowBudget: Int = 40) {
+        self.compiledFloor = compiledFloor
+        self.recordCount = max(0, recordCount)
+        self.windowBudget = max(0, windowBudget)
+    }
+}
+
+public struct LabRow: Identifiable, Sendable, Equatable {
+    public enum Verdict: Sendable, Equatable {
+        /// The message was sealed and opened.
+        case delivered
+        /// The library rejected an attack or a disallowed message.
+        case blocked
+        /// The sender refused to send at all (nothing acceptable to negotiate).
+        case refused
+    }
+
+    public let id: String
+    public let title: String
+    public let detail: String
+    public let verdict: Verdict
+}
+
+public struct MigrationSnapshot: Sendable, Equatable {
+    public var total = 0
+    public var onClassical = 0
+    public var onHybrid = 0
+    public var pending = 0
+    /// Records whose content ciphertext differs from what was written at creation.
+    public var contentChanged = 0
+    /// Records that decrypt to their original plaintext.
+    public var readable = 0
+    public var retirable: [SuiteID] = []
+    public var windowsRun = 0
+}
+
+/// A scripted, fully real run of the library: one signing server, one recipient
+/// server, a current app and a legacy app, three manifests and a set of attacks.
+/// Every row is computed by calling the library; nothing is hard-coded.
+public actor LabScenario {
+    public static let hybrid = XWingHybridSuite.id
+    public static let classical = X25519ClassicalSuite.id
+
+    private let configuration: LabConfiguration
+    private let signer: ManifestSigner
+    private let manifests: [SignedManifest]   // #1, #2, #3
+    private let revival: SignedManifest       // #4: validly signed, tries to loosen
+    private let serverKeys: Keyring
+    private let deviceKeys: Keyring
+    private let legacyRegistry = SuiteRegistry([X25519ClassicalSuite()])
+
+    private let clientEngine: PolicyEngine
+    private let store = InMemoryRecordStore()
+    private let migrator: RewrapMigrator
+    private let protector: RecordProtector
+
+    private var serverPolicies: [EffectivePolicy] = []
+    private var currentPolicies: [EffectivePolicy] = []
+    private var legacyPolicies: [EffectivePolicy] = []
+    private var originalContent: [String: Data] = [:]
+    private var originalPlaintext: [String: Data] = [:]
+    private var windowsRun = 0
+
+    public init(configuration: LabConfiguration, now: Date = Date()) throws {
+        self.configuration = configuration
+        let signer = try ManifestSigner()
+        self.signer = signer
+        let issued = now.addingTimeInterval(-60)
+        let expires = now.addingTimeInterval(30 * 24 * 3600)
+        let m1 = SuiteManifest(
+            sequence: 1, issuedAt: issued, expiresAt: expires, minimumClass: .classical,
+            entries: [.init(suite: Self.classical, status: .active)]
+        )
+        let m2 = SuiteManifest(
+            sequence: 2, issuedAt: issued, expiresAt: expires, minimumClass: .classical,
+            entries: [
+                .init(suite: Self.hybrid, status: .active),
+                .init(suite: Self.classical, status: .deprecated(sunset: now.addingTimeInterval(14 * 24 * 3600))),
+            ]
+        )
+        let m3 = SuiteManifest(
+            sequence: 3, issuedAt: issued, expiresAt: expires, minimumClass: .hybridPostQuantum,
+            entries: [
+                .init(suite: Self.hybrid, status: .active),
+                .init(suite: Self.classical, status: .killed),
+            ]
+        )
+        let m4 = SuiteManifest(
+            sequence: 4, issuedAt: issued, expiresAt: expires, minimumClass: .classical,
+            entries: [
+                .init(suite: Self.classical, status: .active),
+                .init(suite: Self.hybrid, status: .active),
+            ]
+        )
+        manifests = [try signer.sign(m1), try signer.sign(m2), try signer.sign(m3)]
+        revival = try signer.sign(m4)
+        serverKeys = try Keyring(ownerID: "server", suites: [Self.hybrid, Self.classical])
+        deviceKeys = try Keyring(ownerID: "device", suites: [Self.hybrid, Self.classical])
+        clientEngine = try PolicyEngine(
+            trustAnchors: [try signer.trustAnchor()],
+            baseline: manifests[0],
+            compiledFloor: configuration.compiledFloor,
+            store: InMemoryPolicyStateStore()
+        )
+        protector = RecordProtector(keyring: deviceKeys)
+        migrator = RewrapMigrator(store: store, protector: protector)
+    }
+
+    // MARK: - Policies
+
+    /// Walks a fresh engine through manifests #1–#3, snapshotting the policy each time.
+    private func walk(registry: SuiteRegistry, floor: SecurityClass) async throws -> [EffectivePolicy] {
+        let engine = try PolicyEngine(
+            trustAnchors: [try signer.trustAnchor()],
+            baseline: manifests[0],
+            compiledFloor: floor,
+            registry: registry,
+            store: InMemoryPolicyStateStore()
+        )
+        var policies = [await engine.effectivePolicy()]
+        for manifest in manifests.dropFirst() {
+            _ = try await engine.accept(manifest)
+            policies.append(await engine.effectivePolicy())
+        }
+        return policies
+    }
+
+    private func preparePolicies() async throws {
+        guard serverPolicies.isEmpty else { return }
+        serverPolicies = try await walk(registry: .standard, floor: .classical)
+        currentPolicies = try await walk(registry: .standard, floor: configuration.compiledFloor)
+        legacyPolicies = try await walk(registry: legacyRegistry, floor: .classical)
+        _ = try await clientEngine.accept(manifests[1])
+        _ = try await clientEngine.accept(manifests[2])
+    }
+
+    // MARK: - Negotiation
+
+    public func negotiationRows() async throws -> [LabRow] {
+        try await preparePolicies()
+        let stages = ["#1 classical only", "#2 X-Wing preferred, classical deprecated", "#3 classical killed, floor → hybrid"]
+        var rows: [LabRow] = []
+        for (index, stage) in stages.enumerated() {
+            guard index < serverPolicies.count, index < currentPolicies.count, index < legacyPolicies.count else { break }
+            let server = serverPolicies[index]
+            rows.append(exchange(
+                id: "current-\(index)", title: "Manifest \(stage) · current app",
+                sender: currentPolicies[index], senderRegistry: .standard, server: server
+            ))
+            rows.append(exchange(
+                id: "legacy-\(index)", title: "Manifest \(stage) · legacy app",
+                sender: legacyPolicies[index], senderRegistry: legacyRegistry, server: server
+            ))
+        }
+        // A legacy client that never fetched #3 keeps sending classical after the kill.
+        if legacyPolicies.count > 1, let killed = serverPolicies.last {
+            rows.append(exchange(
+                id: "legacy-stale", title: "Legacy app still on #2 · server on #3",
+                sender: legacyPolicies[1], senderRegistry: legacyRegistry, server: killed
+            ))
+        }
+        return rows
+    }
+
+    private func exchange(id: String, title: String, sender: EffectivePolicy, senderRegistry: SuiteRegistry, server: EffectivePolicy) -> LabRow {
+        let sealer = EnvelopeSealer(registry: senderRegistry)
+        let envelope: Envelope
+        do {
+            envelope = try sealer.seal(Data("hello".utf8), to: serverKeys.bundle, policy: sender)
+        } catch {
+            return LabRow(id: id, title: title, detail: "Refuses to send: \(Self.describe(error))", verdict: .refused)
+        }
+        do {
+            let opened = try EnvelopeOpener().open(envelope, with: serverKeys, policy: server)
+            var detail = "Sealed with \(Self.name(opened.suite)); server opened it"
+            if opened.advisory != nil { detail += " (sender on an older manifest)" }
+            return LabRow(id: id, title: title, detail: detail, verdict: .delivered)
+        } catch {
+            return LabRow(id: id, title: title, detail: "Server rejected: \(Self.describe(error))", verdict: .blocked)
+        }
+    }
+
+    // MARK: - Attacks
+
+    public func attackRows() async throws -> [LabRow] {
+        try await preparePolicies()
+        guard serverPolicies.count > 1, currentPolicies.count > 1 else { return [] }
+        let senderOn2 = currentPolicies[1]
+        let serverOn2 = serverPolicies[1]
+        var rows: [LabRow] = []
+
+        // 1. Strip the hybrid key from the bundle the sender fetches.
+        let stripped = KeyBundle(
+            ownerID: serverKeys.bundle.ownerID,
+            keys: serverKeys.bundle.keys.filter { $0.suite != Self.hybrid }
+        )
+        let strippedEnvelope = try? EnvelopeSealer().seal(Data("secret".utf8), to: stripped, policy: senderOn2)
+        rows.append(openAttempt(
+            id: "strip", title: "MITM strips X-Wing from the server's key bundle",
+            envelope: strippedEnvelope, policy: serverOn2
+        ))
+
+        // 2. Same, but the attacker also rewrites the digest field to the real one.
+        let forged = strippedEnvelope.map {
+            Envelope(
+                suite: $0.suite, senderManifestSequence: $0.senderManifestSequence,
+                senderSupported: $0.senderSupported, recipientBundleDigest: serverKeys.bundleDigest,
+                payload: $0.payload
+            )
+        }
+        rows.append(openAttempt(
+            id: "strip-forge", title: "…and forges the bundle-digest field",
+            envelope: forged, policy: serverOn2
+        ))
+
+        // 3. A sender that picks classical although both sides support X-Wing.
+        let downgraded = try? EnvelopeSealer().seal(
+            Data("secret".utf8), to: serverKeys.bundle, suite: Self.classical, policy: senderOn2
+        )
+        rows.append(openAttempt(
+            id: "downgrade", title: "Sender picks classical when X-Wing is available",
+            envelope: downgraded, policy: serverOn2
+        ))
+
+        // 4. Replay manifest #2 after #3.
+        rows.append(await manifestAttempt(id: "rollback", title: "Replay manifest #2 after #3", manifest: manifests[1]))
+
+        // 5. A validly signed #4 that tries to revive classical and lower the floor.
+        do {
+            let outcome = try await clientEngine.accept(revival)
+            let policy = await clientEngine.effectivePolicy()
+            if case .applied(_, let ignored) = outcome, !ignored.isEmpty, !policy.permits(Self.classical) {
+                rows.append(LabRow(
+                    id: "revive", title: "Signed #4 revives classical, lowers floor",
+                    detail: "Applied, but \(ignored.count) loosening(s) ignored; classical stays killed, floor stays \(policy.floor.rawValue)",
+                    verdict: .blocked
+                ))
+            } else {
+                rows.append(LabRow(id: "revive", title: "Signed #4 revives classical, lowers floor", detail: "Loosening took effect", verdict: .delivered))
+            }
+        } catch {
+            rows.append(LabRow(id: "revive", title: "Signed #4 revives classical, lowers floor", detail: Self.describe(error), verdict: .blocked))
+        }
+
+        // 6–8. Signature and payload forgeries against a would-be manifest #5.
+        let attacker = try ManifestSigner()
+        let next = SuiteManifest(
+            sequence: 5, issuedAt: Date().addingTimeInterval(-60), expiresAt: Date().addingTimeInterval(3600),
+            minimumClass: .classical, entries: [.init(suite: Self.classical, status: .active)]
+        )
+        let genuine = try signer.sign(next)
+        let forgedBySomeoneElse = try attacker.sign(next)
+        rows.append(await manifestAttempt(
+            id: "forge-pq", title: "Valid Ed25519, forged ML-DSA-65",
+            manifest: SignedManifest(payload: genuine.payload, classicalSignature: genuine.classicalSignature, postQuantumSignature: forgedBySomeoneElse.postQuantumSignature)
+        ))
+        rows.append(await manifestAttempt(
+            id: "forge-classical", title: "Valid ML-DSA-65, forged Ed25519",
+            manifest: SignedManifest(payload: genuine.payload, classicalSignature: forgedBySomeoneElse.classicalSignature, postQuantumSignature: genuine.postQuantumSignature)
+        ))
+        var tampered = genuine.payload
+        tampered.append(contentsOf: Data(" ".utf8))
+        rows.append(await manifestAttempt(
+            id: "tamper", title: "Manifest payload edited after signing",
+            manifest: SignedManifest(payload: tampered, classicalSignature: genuine.classicalSignature, postQuantumSignature: genuine.postQuantumSignature)
+        ))
+        return rows
+    }
+
+    private func openAttempt(id: String, title: String, envelope: Envelope?, policy: EffectivePolicy) -> LabRow {
+        guard let envelope else {
+            return LabRow(id: id, title: title, detail: "Sender refused to seal", verdict: .refused)
+        }
+        do {
+            _ = try EnvelopeOpener().open(envelope, with: serverKeys, policy: policy)
+            return LabRow(id: id, title: title, detail: "Accepted with \(Self.name(envelope.suite))", verdict: .delivered)
+        } catch {
+            return LabRow(id: id, title: title, detail: Self.describe(error), verdict: .blocked)
+        }
+    }
+
+    private func manifestAttempt(id: String, title: String, manifest: SignedManifest) async -> LabRow {
+        do {
+            _ = try await clientEngine.accept(manifest)
+            return LabRow(id: id, title: title, detail: "Accepted", verdict: .delivered)
+        } catch {
+            return LabRow(id: id, title: title, detail: Self.describe(error), verdict: .blocked)
+        }
+    }
+
+    // MARK: - Data at rest
+
+    /// Creates the configured number of records under manifest #1 (classical only).
+    public func seedRecords() async throws {
+        try await preparePolicies()
+        guard originalContent.isEmpty, let classicalEra = currentPolicies.first else { return }
+        for index in 0..<configuration.recordCount {
+            let digits = String(index)
+            let id = "note-" + String(repeating: "0", count: max(0, 4 - digits.count)) + digits
+            let plaintext = Data("Private note \(index)".utf8)
+            let record = try protector.protect(plaintext, id: id, policy: classicalEra)
+            await store.insert(record)
+            originalContent[id] = record.sealedContent
+            originalPlaintext[id] = plaintext
+        }
+    }
+
+    /// One simulated `BGProcessingTask` window under the current device policy.
+    public func runWindow() async throws -> MigrationReport? {
+        try await seedRecords()
+        let policy = await clientEngine.effectivePolicy()
+        switch try await migrator.runWindow(policy: policy, budget: configuration.windowBudget) {
+        case .ran(let report):
+            windowsRun += 1
+            return report
+        case .alreadyRunning:
+            return nil
+        }
+    }
+
+    public func migrationSnapshot() async throws -> MigrationSnapshot {
+        try await seedRecords()
+        var snapshot = MigrationSnapshot()
+        for record in await store.allRecords() {
+            snapshot.total += 1
+            if record.wrap.suite == Self.classical { snapshot.onClassical += 1 }
+            if record.wrap.suite == Self.hybrid { snapshot.onHybrid += 1 }
+            if record.pendingWrap != nil { snapshot.pending += 1 }
+            if originalContent[record.id] != record.sealedContent { snapshot.contentChanged += 1 }
+            if let plaintext = try? protector.read(record), plaintext == originalPlaintext[record.id] {
+                snapshot.readable += 1
+            }
+        }
+        snapshot.retirable = try await migrator.retirableSuites(policy: clientEngine.effectivePolicy()).sorted()
+        snapshot.windowsRun = windowsRun
+        return snapshot
+    }
+
+    // MARK: - Text
+
+    public static func name(_ suite: SuiteID) -> String {
+        switch suite {
+        case hybrid: return "X-Wing hybrid (ML-KEM-768 + X25519)"
+        case classical: return "classical X25519"
+        default: return suite.rawValue
+        }
+    }
+
+    public static func describe(_ error: Error) -> String {
+        guard let error = error as? CryptoAgilityError else { return "unexpected error" }
+        switch error {
+        case .noAcceptableSuite: return "no acceptable suite, update required"
+        case .suiteNotPermitted(let suite): return "\(name(suite)) is not permitted"
+        case .bundleMismatch: return "bundle digest mismatch"
+        case .decryptionFailed: return "decryption failed (transcript bound into HPKE)"
+        case .downgradeDetected(let chosen, let expected): return "downgrade detected: \(name(chosen)) chosen, \(name(expected)) expected"
+        case .manifestRollback(let current, let offered): return "rollback rejected (#\(offered) < #\(current))"
+        case .manifestSignatureInvalid: return "rejected: both signatures are required"
+        case .manifestMalformed: return "rejected: malformed manifest"
+        case .manifestExpired: return "rejected: expired"
+        case .manifestNotYetValid: return "rejected: not yet valid"
+        case .manifestConflict(let sequence): return "rejected: conflicting manifest #\(sequence)"
+        default: return String(describing: error)
+        }
+    }
+}
