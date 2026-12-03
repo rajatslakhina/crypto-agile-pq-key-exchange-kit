@@ -46,8 +46,9 @@ public struct MigrationReport: Sendable, Equatable {
 /// windows sized for `BGProcessingTask`.
 ///
 /// A record moves **up or sideways** whenever the target is at least as strong as
-/// its current suite. It moves **down** only if its current suite is killed (pass
-/// the engine's `tombstones` as `killed`). A suite that is merely deprecated,
+/// its current suite. It moves **down** only if its current suite is in `killed`
+/// (pass ``PolicyEngine/migrationInputs()``, whose `killed` holds only signed kills).
+/// A suite that is merely deprecated,
 /// unlisted, dropped because the manifest is stale, or in a status this build
 /// doesn't know is not a reason to downgrade: the record stays where it is (still
 /// readable, since ``retirableSuites(policy:killed:)`` never reports that key), and
@@ -79,11 +80,10 @@ public actor RewrapMigrator {
     }
 
     /// Runs one window.
-    /// - Parameter killed: Suites killed on this device (the engine's `tombstones`).
-    ///   Only these are moved *down* to a weaker target; with the default `[]` the
-    ///   migrator never downgrades a record (see `MigrationReport.notPermitted`).
-    ///   Stored tombstones aren't signed, so don't pass them while the engine's
-    ///   `ratchetsOverrideManifest` is true.
+    /// - Parameter killed: Killed suites, from ``PolicyEngine/migrationInputs()``
+    ///   (signed kills only; never pass raw `tombstones`, which aren't signed). Only
+    ///   these are moved *down* to a weaker target; with the default `[]` the migrator
+    ///   never downgrades a record (see `MigrationReport.notPermitted`).
     /// - Parameter budget: Maximum units of work: one re-wrap attempt, one pending
     ///   recovery, or one discard of a stale pending wrap each. A re-wrap is two
     ///   writes (stage, then commit) and the others are one, so a window makes at
@@ -206,16 +206,17 @@ public actor RewrapMigrator {
     /// they are **permanently** unusable on this device, and no record (current or
     /// pending wrap) in *this store* references them.
     ///
-    /// Permanently unusable means killed (pass the engine's `tombstones` as `killed`)
-    /// or below `policy.floor`. The manifest part of that floor only rises on this
+    /// Permanently unusable means in `killed` (pass ``PolicyEngine/migrationInputs()``,
+    /// whose `killed` holds only signed kills) or below `policy.floor`. The manifest part of that floor only rises on this
     /// device; the compiled part is this build's choice, so don't lower it in a later
     /// build once keys below it have been destroyed. A suite that is merely
     /// deprecated, unlisted, or dropped because the manifest is stale is *not*
     /// reported: a later manifest may permit it again. With the default `killed: []`
     /// only suites below the floor are reported. "Safe to destroy" covers this
     /// store's records only; if the same keyring also opens envelopes (it publishes a
-    /// `KeyBundle`), check those separately. Stored tombstones aren't signed: don't pass
-    /// `killed` or destroy keys while the engine's `ratchetsOverrideManifest` is true.
+    /// `KeyBundle`), check those separately. Never pass raw `tombstones` as `killed`:
+    /// stored tombstones aren't signed, and a planted one would mark a live key as
+    /// safe to destroy.
     public func retirableSuites(policy: EffectivePolicy, killed: Set<SuiteID> = []) async throws -> Set<SuiteID> {
         var candidates = protector.keyring.suites.filter { id in
             guard !policy.permits(id) else { return false }

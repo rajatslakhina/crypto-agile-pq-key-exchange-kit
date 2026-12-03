@@ -430,9 +430,8 @@ public actor LabScenario {
     /// One simulated `BGProcessingTask` window under the current device policy.
     public func runWindow() async throws -> MigrationReport? {
         try await seedRecords()
-        let policy = await clientEngine.effectivePolicy()
-        let killed = await clientEngine.tombstones
-        switch try await migrator.runWindow(policy: policy, killed: killed, budget: configuration.windowBudget) {
+        let inputs = await clientEngine.migrationInputs()
+        switch try await migrator.runWindow(policy: inputs.policy, killed: inputs.killed, budget: configuration.windowBudget) {
         case .ran(let report):
             windowsRun += 1
             return report
@@ -454,10 +453,8 @@ public actor LabScenario {
                 snapshot.readable += 1
             }
         }
-        snapshot.retirable = try await migrator.retirableSuites(
-            policy: clientEngine.effectivePolicy(),
-            killed: clientEngine.tombstones
-        ).sorted()
+        let inputs = await clientEngine.migrationInputs()
+        snapshot.retirable = try await migrator.retirableSuites(policy: inputs.policy, killed: inputs.killed).sorted()
         snapshot.windowsRun = windowsRun
         return snapshot
     }

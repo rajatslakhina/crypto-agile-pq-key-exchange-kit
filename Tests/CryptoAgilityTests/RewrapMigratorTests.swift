@@ -72,6 +72,7 @@ final class RewrapMigratorTests: XCTestCase {
         let migrator = RewrapMigrator(store: store, protector: protector)
 
         let r = try report(try await migrator.runWindow(policy: afterKill, budget: 100))
+        XCTAssertEqual(r.notPermitted, 0)
         XCTAssertEqual(r.target, hybrid)
         XCTAssertEqual(r.rewrapped, 12)
         XCTAssertEqual(r.remaining, 0)
@@ -209,6 +210,7 @@ final class RewrapMigratorTests: XCTestCase {
         let r = try report(try await RewrapMigrator(store: DiscardFailingStore(inner: inner), protector: protector).runWindow(policy: afterKill, budget: 10))
         XCTAssertEqual(r.failures, ["r0": .storeFailed(recordID: "r0")])
         XCTAssertEqual(r.remaining, 0, "the record is already on the target suite")
+        XCTAssertEqual(r.notPermitted, 0)
     }
 
     func testDiscardingAStalePendingWrapCountsAgainstTheBudget() async throws {
@@ -248,7 +250,7 @@ final class RewrapMigratorTests: XCTestCase {
         XCTAssertNotNil(staged)
 
         let r = try report(try await RewrapMigrator(store: inner, protector: protector).runWindow(policy: afterKill, budget: 0))
-        XCTAssertEqual([r.recoveredPending, r.discardedPending, r.remaining], [0, 0, 1])
+        XCTAssertEqual([r.recoveredPending, r.discardedPending, r.remaining, r.notPermitted], [0, 0, 1, 0])
         XCTAssertEqual(r.stopReason, .budgetExhausted)
         let stillStaged = await inner.record("r0")?.pendingWrap
         XCTAssertEqual(stillStaged, staged)
@@ -267,7 +269,7 @@ final class RewrapMigratorTests: XCTestCase {
 
         let r = try report(try await migrator.runWindow(policy: reRanked, budget: 100))
         XCTAssertEqual(r.target, classical)
-        XCTAssertEqual([r.rewrapped, r.remaining], [0, 0])
+        XCTAssertEqual([r.rewrapped, r.remaining, r.notPermitted], [0, 0, 0], "X-Wing is still permitted, so nothing is reported as left on an unpermitted suite")
         let after = await store.allRecords()
         XCTAssertEqual(after, before, "records under the stronger, still-permitted suite stay there")
     }
@@ -417,5 +419,43 @@ final class RewrapMigratorTests: XCTestCase {
         _ = try await migrator.runWindow(policy: afterKill, budget: 3)
         let done = try await migrator.retirableSuites(policy: afterKill)
         XCTAssertEqual(done, [classical])
+    }
+
+    /// A tombstone planted in stored state for a suite the signed manifest only
+    /// deprecated: no tamper flag fires (the ranking is unchanged), but
+    /// `migrationInputs()` still ignores it, so no record moves down and the key isn't
+    /// reported as safe to destroy. A signed kill does count.
+    func testPlantedTombstoneNeverMovesDataDownOrRetiresAKey() async throws {
+        let signer = try ManifestSigner()
+        let clock = TestClock()
+        let deprecated = try signer.sign(manifest(2, [(hybrid, .deprecated(sunset: .distantPast)), (classical, .active)]))
+        let planted = PolicyState(manifest: deprecated, tombstones: [hybrid], floor: .classical, highestSequence: 2)
+        let engine = try PolicyEngine(
+            trustAnchors: [try signer.trustAnchor()],
+            baseline: try signer.sign(manifest(1, [(hybrid, .active), (classical, .active)])),
+            compiledFloor: .classical,
+            store: InMemoryPolicyStateStore(planted),
+            clock: { clock.now }
+        )
+        let flagged = await engine.ratchetsOverrideManifest
+        XCTAssertFalse(flagged, "the planted tombstone doesn't change the ranking, so the flag can't see it")
+        let inputs = await engine.migrationInputs()
+        XCTAssertEqual(inputs.killed, [])
+
+        let store = InMemoryRecordStore()
+        await store.insert(try protector.protect(Data("x".utf8), id: "r0", policy: afterKill))
+        let migrator = RewrapMigrator(store: store, protector: protector)
+        let r = try report(try await migrator.runWindow(policy: inputs.policy, killed: inputs.killed, budget: 10))
+        XCTAssertEqual([r.rewrapped, r.notPermitted], [0, 1])
+        let record = await store.record("r0")
+        XCTAssertEqual(record?.wrap.suite, hybrid)
+        let retirable = try await migrator.retirableSuites(policy: inputs.policy, killed: inputs.killed)
+        XCTAssertEqual(retirable, [], "the X-Wing key is still referenced and only deprecated")
+
+        _ = try await engine.accept(signer.sign(manifest(3, [(hybrid, .killed), (classical, .active)])))
+        let afterSignedKill = await engine.migrationInputs()
+        XCTAssertEqual(afterSignedKill.killed, [hybrid])
+        let moved = try report(try await migrator.runWindow(policy: afterSignedKill.policy, killed: afterSignedKill.killed, budget: 10))
+        XCTAssertEqual(moved.rewrapped, 1)
     }
 }

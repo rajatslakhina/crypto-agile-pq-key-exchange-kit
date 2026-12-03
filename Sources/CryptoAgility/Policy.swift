@@ -294,6 +294,21 @@ public actor PolicyEngine {
         )
     }
 
+    /// The inputs for one ``RewrapMigrator`` window or a
+    /// ``RewrapMigrator/retirableSuites(policy:killed:)`` check, read in one isolated
+    /// step so no `accept` can land between the policy and the kills.
+    ///
+    /// `killed` holds only kills the verified current manifest asserts (and this device
+    /// has tombstoned). Stored tombstones aren't signed, so a tombstone planted in
+    /// stored state never moves data down or makes a key look safe to destroy, whatever
+    /// the tamper flags say. The server rule that goes with it: keep listing a killed
+    /// suite as killed in later manifests. A suite dropped from the list stays unusable
+    /// (its tombstone still applies to policy) but is no longer a reason to move data
+    /// down or destroy its key.
+    public func migrationInputs() -> MigrationInputs {
+        MigrationInputs(policy: effectivePolicy(), killed: state.tombstones.intersection(Self.kills(in: current)))
+    }
+
     /// Verifies, validates and (if newer) applies a manifest from the server.
     public func accept(_ signed: SignedManifest) throws -> AcceptOutcome {
         let offered = try Self.verifiedDecode(signed, anchors: anchors)
@@ -351,4 +366,12 @@ public actor PolicyEngine {
     private static func kills(in manifest: SuiteManifest) -> Set<SuiteID> {
         Set(manifest.entries.filter { $0.status == .killed }.map(\.suite))
     }
+}
+
+/// What ``PolicyEngine/migrationInputs()`` returns: a policy and the signed kills it
+/// was evaluated with, taken from one snapshot of the engine.
+public struct MigrationInputs: Sendable {
+    public let policy: EffectivePolicy
+    /// Suites the verified current manifest lists as killed. Pass as `killed:`.
+    public let killed: Set<SuiteID>
 }
