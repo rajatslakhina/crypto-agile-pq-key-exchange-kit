@@ -334,12 +334,11 @@ final class RewrapMigratorTests: XCTestCase {
         XCTAssertEqual(Set(before.map(\.wrap.suite)), [hybrid])
 
         _ = try await engine.accept(signer.sign(manifest(2, [(hybrid, .deprecated(sunset: .distantPast)), (classical, .active)])))
-        let deprecatedPolicy = await engine.effectivePolicy()
-        XCTAssertEqual(deprecatedPolicy.ranking, [classical])
-        let killed = await engine.tombstones
-        XCTAssertEqual(killed, [])
+        let inputs = await engine.migrationInputs()
+        XCTAssertEqual(inputs.policy.ranking, [classical])
+        XCTAssertEqual(inputs.killed, [])
 
-        let r = try report(try await RewrapMigrator(store: store, protector: protector).runWindow(policy: deprecatedPolicy, killed: killed, budget: 100))
+        let r = try report(try await RewrapMigrator(store: store, protector: protector).runWindow(policy: inputs.policy, killed: inputs.killed, budget: 100))
         XCTAssertEqual(r.target, classical)
         XCTAssertEqual([r.rewrapped, r.remaining, r.notPermitted], [0, 0, 3])
         let after = await store.allRecords()
@@ -387,17 +386,17 @@ final class RewrapMigratorTests: XCTestCase {
 
     // MARK: Key retirement
 
-    /// Only permanently unusable suites are retirable: killed (tombstoned) or below the
-    /// floor. Deprecated, unlisted or stale-dropped suites may be permitted again.
+    /// Only permanently unusable suites are retirable: killed (a signed kill from
+    /// `migrationInputs()`) or below the floor. Deprecated, unlisted or stale-dropped suites may be permitted again.
     func testOnlyKilledOrBelowFloorSuitesAreRetirable() async throws {
         let migrator = RewrapMigrator(store: InMemoryRecordStore(), protector: protector)
         // classical unlisted, floor classical: not retirable (a later manifest may list it again)
         let unlisted = try await migrator.retirableSuites(policy: policy([hybrid], sequence: 2, floor: .classical))
         XCTAssertEqual(unlisted, [])
-        // the same, but the engine's tombstones say classical was killed
+        // the same, but the signed manifest kills classical
         let killed = try await migrator.retirableSuites(policy: policy([hybrid], sequence: 2, floor: .classical), killed: [classical])
         XCTAssertEqual(killed, [classical])
-        // below the (only-rising) floor: retirable, even while the manifest is stale
+        // below the floor: retirable, even while the manifest is stale
         let stale = EffectivePolicy(manifestSequence: 3, floor: .hybridPostQuantum, isStale: true, ranking: [hybrid])
         let belowFloor = try await migrator.retirableSuites(policy: stale)
         XCTAssertEqual(belowFloor, [classical])

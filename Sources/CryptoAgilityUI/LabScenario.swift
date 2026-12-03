@@ -108,6 +108,8 @@ public actor LabScenario {
     func injectPreparationFailures(_ count: Int) { injectedPreparationFailures = max(0, count) }
     /// How many preparation attempts have run to completion (tests assert 1).
     private(set) var completedPreparations = 0
+    /// Test hook: how many attack runs completed.
+    private(set) var completedAttackRuns = 0
     private var originalContent: [String: Data] = [:]
     private var originalPlaintext: [String: Data] = [:]
     private var windowsRun = 0
@@ -265,20 +267,30 @@ public actor LabScenario {
 
     // MARK: - Attacks
 
-    /// The attack run is computed once and later calls return the same rows. Running
-    /// it twice would replay manifest #4 against an engine that already applied it.
-    /// Preparation happens first and outside the memo, so a transient preparation
-    /// failure is retried rather than cached.
+    /// The attack run is computed once so every caller sees identical rows. A failed
+    /// run clears its own memo (see `attacksAttempt`), so a failure is retried rather
+    /// than cached, like preparation and seeding.
     public func attackRows() async throws -> [LabRow] {
         try await preparePolicies()
         let task: Task<[LabRow], Error>
         if let existing = attacks {
             task = existing
         } else {
-            task = Task { try await self.performAttacks() }
+            task = Task { try await self.attacksAttempt() }
             attacks = task
         }
         return try await task.value
+    }
+
+    private func attacksAttempt() async throws -> [LabRow] {
+        do {
+            let rows = try await performAttacks()
+            completedAttackRuns += 1
+            return rows
+        } catch {
+            attacks = nil
+            throw error
+        }
     }
 
     /// The manifest attacks run against a second device that has also applied #1–#3,

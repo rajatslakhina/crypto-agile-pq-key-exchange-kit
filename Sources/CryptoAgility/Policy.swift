@@ -301,7 +301,7 @@ public actor PolicyEngine {
     }
 
     /// The inputs for one ``RewrapMigrator`` window or a
-    /// ``RewrapMigrator/retirableSuites(policy:killed:)`` check, read in one isolated
+    /// ``RewrapMigrator/retirableSuites(_:)`` check, read in one isolated
     /// step so no `accept` can land between the policy and the kills.
     ///
     /// `killed` is exactly the set of suites the verified current manifest lists as

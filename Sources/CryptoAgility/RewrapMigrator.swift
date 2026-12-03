@@ -51,7 +51,7 @@ public struct MigrationReport: Sendable, Equatable {
 /// A suite that is merely deprecated,
 /// unlisted, dropped because the manifest is stale, or in a status this build
 /// doesn't know is not a reason to downgrade: the record stays where it is (still
-/// readable, since ``retirableSuites(policy:killed:)`` never reports that key), and
+/// readable, since ``retirableSuites(_:)`` never reports that key), and
 /// only new data follows the ranking. A kill of the stronger suite does move data
 /// down; see the README's Limits.
 ///

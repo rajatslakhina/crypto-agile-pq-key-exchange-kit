@@ -102,7 +102,9 @@ final class LabScenarioTests: XCTestCase {
         XCTAssertEqual(a, b)
         XCTAssertTrue(a.allSatisfy { $0.verdict == .blocked })
         let third = try await scenario.attackRows()
-        XCTAssertEqual(third, a, "a later call must not replay manifest #4 and report it as a failure")
+        XCTAssertEqual(third, a)
+        let runs = await scenario.completedAttackRuns
+        XCTAssertEqual(runs, 1, "three calls share one memoised attack run")
     }
 
     func testConcurrentWindowAndSnapshotSeedOnceAndNeverReportChangedContent() async throws {
