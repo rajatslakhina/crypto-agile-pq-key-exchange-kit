@@ -211,7 +211,7 @@ public actor RewrapMigrator {
     ///
     /// Permanently unusable means in `killed` (pass ``PolicyEngine/migrationInputs()``,
     /// whose `killed` holds only signed kills) or below `policy.floor`. The manifest part of that floor only rises on this
-    /// device; the compiled part is this build's choice, so don't lower it in a later
+    /// device unless the stored floor is tampered with (see the README's Limits); the compiled part is this build's choice, so don't lower it in a later
     /// build once keys below it have been destroyed. A suite that is merely
     /// deprecated, unlisted, or dropped because the manifest is stale is *not*
     /// reported: a later manifest may permit it again. With the default `killed: []`
