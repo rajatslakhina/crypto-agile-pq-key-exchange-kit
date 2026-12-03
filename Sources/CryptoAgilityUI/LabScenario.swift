@@ -183,15 +183,21 @@ public actor LabScenario {
         if let existing = preparation {
             task = existing
         } else {
-            task = Task { try await self.performPreparation() }
+            task = Task { try await self.preparationAttempt() }
             preparation = task
         }
+        try await task.value
+    }
+
+    /// Runs one preparation attempt. On failure the attempt clears its own memo
+    /// before it completes, so no caller ever writes the memo: a retry can only be
+    /// created after the failed attempt has removed itself, and two attempts can
+    /// never be memoised (or run) at once.
+    private func preparationAttempt() async throws {
         do {
-            try await task.value
+            try await performPreparation()
         } catch {
-            // A failed step is not cached: the next call retries it. Only clear the
-            // memo if it still holds *this* task; a retry may already have replaced it.
-            if preparation == task { preparation = nil }
+            preparation = nil
             throw error
         }
     }
@@ -257,10 +263,12 @@ public actor LabScenario {
 
     // MARK: - Attacks
 
-    /// Computed once; later calls return the same rows, including a cached failure.
-    /// (Running the attacks twice would replay manifest #4 against an engine that
-    /// already applied it, so this step is deliberately not retried.)
+    /// The attack run is computed once and later calls return the same rows. Running
+    /// it twice would replay manifest #4 against an engine that already applied it.
+    /// Preparation happens first and outside the memo, so a transient preparation
+    /// failure is retried rather than cached.
     public func attackRows() async throws -> [LabRow] {
+        try await preparePolicies()
         let task: Task<[LabRow], Error>
         if let existing = attacks {
             task = existing
@@ -385,15 +393,19 @@ public actor LabScenario {
         if let existing = seeding {
             task = existing
         } else {
-            task = Task { try await self.performSeeding() }
+            task = Task { try await self.seedingAttempt() }
             seeding = task
         }
+        try await task.value
+    }
+
+    /// One seeding attempt; like `preparationAttempt`, it clears its own memo on
+    /// failure. Retrying is safe because `insert` replaces records by id.
+    private func seedingAttempt() async throws {
         do {
-            try await task.value
+            try await performSeeding()
         } catch {
-            // Retrying is safe: `insert` replaces records by id. Only clear the memo if
-            // it still holds *this* task.
-            if seeding == task { seeding = nil }
+            seeding = nil
             throw error
         }
     }

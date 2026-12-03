@@ -63,7 +63,7 @@ flowchart LR
 
 ## Design decisions and the alternatives I rejected
 
-**Hybrid by default, not post-quantum only.** X-Wing combines ML-KEM-768 with X25519, so an attacker has to break both. A pure ML-KEM suite would put the whole app on the one assumption this week's papers poked at. Classical-only suites stay registered for interoperability and existing data, and the demo shows them being killed.
+**Hybrid by default, not post-quantum only.** X-Wing combines ML-KEM-768 with X25519, so an attacker has to break both. A pure ML-KEM suite would put the whole app on the one assumption the November 2026 lattice papers poked at. Classical-only suites stay registered for interoperability and existing data, and the demo shows them being killed.
 
 **Two signatures on the manifest, both required.** The manifest decides which cryptography every device uses, so it is the highest-value target in the system. It is signed with Ed25519 *and* ML-DSA-65, and a device needs both to verify. Accepting either one would make the manifest only as strong as the weaker scheme.
 
@@ -94,12 +94,12 @@ flowchart LR
 - **No replay protection for envelopes.** Track message ids at the application layer.
 - **Bundle authenticity is your identity layer's job.** The library detects a bundle altered in transit (the digest is bound into every envelope), but it can't tell you a bundle belongs to who it claims.
 - **The device clock is trusted** for manifest expiry and deprecation sunsets. Winding the clock back can stretch a deprecated suite's life. It can't revive a killed suite or lower the floor.
-- **Rollback protection is only as durable as `PolicyStateStore`.** The package ships an in-memory store. In an app, use the Keychain. If the state is *wiped*, the device falls back to the compiled baseline (tombstones from the baseline survive; later ones don't). If it is *unreadable*, `PolicyEngine.init` throws rather than overwrite it, and the app must decide what to do. Stored ratchets aren't signed. Anyone who can write the app's Keychain items can delete them, or inflate `highestSequence` so that every later manifest is rejected as a rollback: a freeze that blocks future kills. They can also add tombstones, which no signed manifest can undo. Tombstoning only the hybrid suite while the manifest still permits classical silently moves every new seal and record wrap to classical. Tombstoning everything leaves nothing usable. Nobody can use stored state to revive a kill or lower the floor. Three flags let an app detect tampering and decide whether to reset the store:
+- **Rollback protection is only as durable as `PolicyStateStore`.** The package ships an in-memory store. In an app, use the Keychain. If the state is *wiped*, the device falls back to the compiled baseline (tombstones from the baseline survive; later ones don't). If it is *unreadable*, `PolicyEngine.init` throws rather than overwrite it, and the app must decide what to do. Stored ratchets aren't signed. Anyone who can write the app's Keychain items can delete them, or inflate `highestSequence` so that every later manifest is rejected as a rollback: a freeze that blocks future kills. They can also add tombstones, which no signed manifest can undo. Tombstoning only the hybrid suite while the manifest still permits classical silently moves every new seal and record wrap to classical. Tombstoning classical, or raising the stored floor, silently drops interop with classical-only peers. Tombstoning everything leaves nothing usable. Nobody can use stored state to revive a kill or lower the floor. Three flags let an app detect tampering and decide whether to reset the store:
   - `PolicyEngine.hasUnverifiedHighWater` detects the freeze (equivalently, a `manifestRollback` whose `current` exceeds `currentManifest.sequence`).
-  - `PolicyEngine.ratchetsOverrideManifest` detects stored ratchets changing which suite new data uses, including the silent downgrade.
+  - `PolicyEngine.ratchetsOverrideManifest` detects stored ratchets changing which suites are permitted at all: the silent downgrade, a dropped weaker suite, or an inflated floor.
   - `PolicyEngine.hasUnusablePolicy` detects "nothing usable, although the current manifest permits something".
   
-  Deleting stored state outright can't be detected; it only falls back to the compiled baseline.
+  Two kinds of tampering can't be detected. Deleting stored state falls back to the compiled baseline. Replacing it with an older but genuinely signed state (with that state's own ratchets) rolls the device back to that manifest until its next fetch.
 - **A stolen signing key can still do damage.** It can kill suites (denial of service) and re-rank suites that are still permitted. It can't revive a kill or lower the floor on a device that has already seen them.
 - **Keys aren't persisted or zeroised.** `SuitePrivateKey` is plain `Data` in memory. Store it in the Keychain, ideally wrapped by a Secure Enclave key.
 - **Each migration window reads every record** to report an exact `remaining` count. That's fine for thousands of records. For millions, add a "needs migration" index to your store.
@@ -107,7 +107,7 @@ flowchart LR
 ## Using it
 
 ```swift
-.package(url: "https://github.com/rajatslakhina/crypto-agile-pq-key-exchange-kit.git", from: "1.6.0")
+.package(url: "https://github.com/rajatslakhina/crypto-agile-pq-key-exchange-kit.git", from: "1.7.0")
 ```
 
 ```swift
@@ -139,9 +139,9 @@ task.expirationHandler = { window.cancel() }
 
 ## Verification
 
-- `swift build -Xswiftc -warnings-as-errors` and `swift test -Xswiftc -warnings-as-errors` on a clean tree: **103 tests, 0 failures** (91 in `CryptoAgilityTests`, 12 in `CryptoAgilityUITests`). Run locally with Xcode 27.2 / Swift 6.4.2 on macOS 27.2.1.
+- `swift build -Xswiftc -warnings-as-errors` and `swift test -Xswiftc -warnings-as-errors` on a clean tree: **106 tests, 0 failures** (93 in `CryptoAgilityTests`, 13 in `CryptoAgilityUITests`). Run locally with Xcode 27.2 / Swift 6.4.2 on macOS 27.2.1.
 - `xcodebuild -scheme CryptoAgility-Package -destination 'generic/platform=iOS Simulator' build` succeeds, locally and in CI.
-- CI: [GitHub Actions](https://github.com/rajatslakhina/crypto-agile-pq-key-exchange-kit/actions) runs two jobs on `macos-26` for every push to `main` and every pull request: `swift build` + `swift test` with warnings as errors (the full 103 tests), and an `xcodebuild` build for the iOS Simulator. The workflow uses the runner image's default Xcode, and each run's log records which one.
+- CI: [GitHub Actions](https://github.com/rajatslakhina/crypto-agile-pq-key-exchange-kit/actions) runs two jobs on `macos-26` for every push to `main` and every pull request: `swift build` + `swift test` with warnings as errors (the full 106 tests), and an `xcodebuild` build for the iOS Simulator. The workflow uses the runner image's default Xcode, and each run's log records which one.
 
 ## License
 

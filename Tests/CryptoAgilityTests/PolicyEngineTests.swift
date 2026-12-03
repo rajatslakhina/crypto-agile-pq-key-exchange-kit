@@ -215,7 +215,7 @@ final class PolicyEngineTests: XCTestCase {
         let sequence = await e.currentManifest.sequence
         XCTAssertEqual(sequence, 1, "the unverifiable manifest is not used")
         let ranking = await e.effectivePolicy().ranking
-        XCTAssertEqual(ranking, [hybrid], "but tombstones and floor only tighten, so they are kept")
+        XCTAssertEqual(ranking, [hybrid], "the stored tombstones and floor still apply, because they can't be used to loosen policy")
         let highest = await e.highestSequence
         XCTAssertEqual(highest, 9)
     }
@@ -320,6 +320,36 @@ final class PolicyEngineTests: XCTestCase {
         let healthy = try engine(baseline: m2)
         let healthyOverride = await healthy.ratchetsOverrideManifest
         XCTAssertFalse(healthyOverride)
+    }
+
+    /// Tombstoning a weaker suite, or inflating the stored floor, leaves the preferred
+    /// suite alone but silently drops interop with classical-only peers.
+    func testTombstoneOrFloorOnAWeakerSuiteIsAlsoFlaggedAsAnOverride() async throws {
+        let m2 = manifest(1, [(hybrid, .active), (classical, .deprecated(sunset: t0.addingTimeInterval(1_000)))])
+        for tampered in [
+            PolicyState(manifest: try signer.sign(m2), tombstones: [classical], floor: .classical, highestSequence: 1),
+            PolicyState(manifest: try signer.sign(m2), tombstones: [], floor: .hybridPostQuantum, highestSequence: 1),
+        ] {
+            let e = try engine(baseline: m2, store: InMemoryPolicyStateStore(tampered))
+            let ranking = await e.effectivePolicy().ranking
+            XCTAssertEqual(ranking, [hybrid])
+            let unusable = await e.hasUnusablePolicy
+            XCTAssertFalse(unusable)
+            let override = await e.ratchetsOverrideManifest
+            XCTAssertTrue(override, "the preferred suite is unchanged, so only a whole-ranking comparison sees this")
+        }
+    }
+
+    func testRevivalWhileSomethingIsStillUsableIsReportedAsAnOverrideButNotAsUnusable() async throws {
+        let e = try engine(baseline: manifest(1, [(hybrid, .active), (classical, .active)]))
+        _ = try await e.accept(signer.sign(manifest(2, [(hybrid, .active), (classical, .killed)])))
+        _ = try await e.accept(signer.sign(manifest(3, [(classical, .active), (hybrid, .active)])))
+        let ranking = await e.effectivePolicy().ranking
+        XCTAssertEqual(ranking, [hybrid])
+        let unusable = await e.hasUnusablePolicy
+        XCTAssertFalse(unusable)
+        let override = await e.ratchetsOverrideManifest
+        XCTAssertTrue(override)
     }
 
     func testRevivalOfAKilledSuiteIsReportedAsAnOverride() async throws {

@@ -166,8 +166,10 @@ public actor PolicyEngine {
     ///   - compiledFloor: The weakest class this build will ever use, whatever any
     ///     manifest says.
     ///   - store: Where state survives relaunches. The stored ratchets (tombstones,
-    ///     floor, highest sequence) are always kept, because they can only tighten
-    ///     policy. The stored *manifest* is used only if it still verifies against
+    ///     floor, highest sequence) are always kept: they can't revive a kill or lower
+    ///     the floor, but they are unsigned, so tampering can remove suites or freeze
+    ///     updates (see `ratchetsOverrideManifest`, `hasUnusablePolicy` and
+    ///     `hasUnverifiedHighWater`). The stored *manifest* is used only if it still verifies against
     ///     `trustAnchors`; otherwise the baseline is used. If the store throws on
     ///     load, initialisation throws rather than overwrite state it couldn't read.
     public init(
@@ -189,8 +191,9 @@ public actor PolicyEngine {
         var chosenManifest = baselineManifest
 
         if let stored = try store.load() {
-            // Ratchets only tighten, so they are merged whether or not the stored
-            // manifest still verifies.
+            // Ratchets can't revive a kill or lower the floor, so they are merged
+            // whether or not the stored manifest still verifies. Tampering with them
+            // is detected by the flags below, not prevented.
             chosenState.tombstones.formUnion(stored.tombstones)
             chosenState.floor = max(chosenState.floor, stored.floor)
             chosenState.highestSequence = max(chosenState.highestSequence, stored.highestSequence)
@@ -242,16 +245,19 @@ public actor PolicyEngine {
         return actual.ranking.isEmpty && !withoutRatchets.ranking.isEmpty
     }
 
-    /// True when the device's stored ratchets change which suite new data is
-    /// written with: the current manifest on its own would prefer a different suite
-    /// (or any suite at all) than the one the device actually uses. It covers
-    /// `hasUnusablePolicy` and the subtler case of a tombstone on only the strongest
-    /// suite, which silently moves new seals to a weaker one the manifest still
-    /// permits. A legitimate cause is a manifest trying to revive a suite this
-    /// device saw killed; otherwise it means the stored state was tampered with.
+    /// True when the device's stored ratchets change which suites are permitted:
+    /// the current manifest and compiled floor on their own would give a different
+    /// ranking than the one the device actually uses. Both evaluations use the same
+    /// manifest, clock and registry, so any difference comes from stored tombstones
+    /// or the stored floor. It covers every tombstone or floor change: on the strongest
+    /// suite (a silent downgrade of new seals), on a weaker one (silently dropping
+    /// interop), or on all of them (`hasUnusablePolicy`). Legitimate causes are a
+    /// manifest that tries to revive a suite this device saw killed, or one that
+    /// lowers the floor below what this device has seen. Otherwise it means the
+    /// stored state was tampered with.
     public var ratchetsOverrideManifest: Bool {
         let (actual, withoutRatchets) = rankingsWithAndWithoutRatchets()
-        return actual.preferred != withoutRatchets.preferred
+        return actual.ranking != withoutRatchets.ranking
     }
 
     /// The real policy, and the policy the current manifest and compiled floor

@@ -38,6 +38,11 @@ public final class AgilityLab {
         }
     }
 
+    /// Retries whatever failed last: setup if it never completed, otherwise a window.
+    public func retry() async {
+        if isPrepared { await runWindow() } else { await prepare() }
+    }
+
     public func runWindow() async {
         guard let scenario, !isWorking else { return }
         isWorking = true
@@ -45,6 +50,7 @@ public final class AgilityLab {
         do {
             if let report = try await scenario.runWindow() { lastReport = report }
             migration = try await scenario.migrationSnapshot()
+            failure = nil
         } catch {
             failure = LabScenario.describe(error)
         }
@@ -231,7 +237,7 @@ public struct AgilityLabView: View {
         if let failure = lab.failure {
             Section {
                 Text(failure).foregroundStyle(.red)
-                Button("Retry") { Task { await lab.prepare() } }
+                Button("Retry") { Task { await lab.retry() } }
             }
         }
     }

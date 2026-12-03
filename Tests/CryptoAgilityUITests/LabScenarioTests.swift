@@ -127,6 +127,9 @@ final class LabScenarioTests: XCTestCase {
         XCTAssertEqual(snapshot.total, LabConfiguration.maximumRecordCount)
     }
 
+    /// Callers never write the memo; a failed attempt removes itself before it
+    /// completes. So however failures and retries interleave, exactly one attempt
+    /// runs to completion (a second would replay manifest #2 into a rollback).
     func testFailedPreparationIsRetriedOnceEvenUnderConcurrentRetries() async throws {
         let scenario = try LabScenario(configuration: LabConfiguration(recordCount: 2))
         await scenario.injectPreparationFailures(1)
@@ -134,8 +137,10 @@ final class LabScenarioTests: XCTestCase {
         async let b = scenario.negotiationRows()
         let aRows = try? await a
         let bRows = try? await b
-        let firstAttempt = [aRows != nil, bRows != nil]
-        XCTAssertEqual(firstAttempt, [false, false], "both callers share the one failing attempt")
+        // The injected failure is seen by whoever joined the failing attempt (at least
+        // one caller). A caller that arrives after that attempt removed itself gets a
+        // fresh attempt instead; either way only one attempt may complete.
+        XCTAssertTrue(aRows == nil || bRows == nil, "the injected failure must surface")
 
         async let c = scenario.negotiationRows()
         async let d = scenario.attackRows()
@@ -144,6 +149,16 @@ final class LabScenarioTests: XCTestCase {
         XCTAssertTrue(attacks.allSatisfy { $0.verdict == .blocked })
         let completed = await scenario.completedPreparations
         XCTAssertEqual(completed, 1, "concurrent retries share one preparation; a second would replay #2 into a rollback")
+    }
+
+    func testAttackRowsRetryAFailedPreparationInsteadOfCachingIt() async throws {
+        let scenario = try LabScenario(configuration: LabConfiguration(recordCount: 1))
+        await scenario.injectPreparationFailures(1)
+        let first = try? await scenario.attackRows()
+        XCTAssertNil(first)
+        let second = try await scenario.attackRows()
+        XCTAssertEqual(second.count, 8)
+        XCTAssertTrue(second.allSatisfy { $0.verdict == .blocked })
     }
 
     func testCustomClockInThePastStillProducesTheFullScenario() async throws {

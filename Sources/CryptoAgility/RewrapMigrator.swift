@@ -63,9 +63,10 @@ public actor RewrapMigrator {
 
     /// Runs one window.
     /// - Parameter budget: Maximum units of work: one re-wrap attempt, one pending
-    ///   recovery, or one discard of a stale pending wrap each. Every store write
-    ///   counts, so a window never writes more than `budget` times. Negative values
-    ///   are treated as zero.
+    ///   recovery, or one discard of a stale pending wrap each. A re-wrap is two
+    ///   writes (stage, then commit) and the others are one, so a window makes at
+    ///   most `2 × budget` store writes, and `budget: 0` means zero writes. Negative
+    ///   values are treated as zero.
     public func runWindow(policy: EffectivePolicy, budget: Int) async throws -> WindowResult {
         guard !isRunning else { return .alreadyRunning }
         isRunning = true
