@@ -453,7 +453,10 @@ public actor LabScenario {
                 snapshot.readable += 1
             }
         }
-        snapshot.retirable = try await migrator.retirableSuites(policy: clientEngine.effectivePolicy()).sorted()
+        snapshot.retirable = try await migrator.retirableSuites(
+            policy: clientEngine.effectivePolicy(),
+            killed: clientEngine.tombstones
+        ).sorted()
         snapshot.windowsRun = windowsRun
         return snapshot
     }

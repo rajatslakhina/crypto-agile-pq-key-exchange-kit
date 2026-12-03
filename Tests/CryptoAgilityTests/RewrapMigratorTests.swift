@@ -254,6 +254,38 @@ final class RewrapMigratorTests: XCTestCase {
         XCTAssertEqual(stillStaged, staged)
     }
 
+    /// The deliberately broken input for the "no downgrade of data at rest" claim: a
+    /// validly signed manifest that ranks classical above X-Wing with a classical floor.
+    func testReRankPreferringAWeakerSuiteNeverDowngradesStoredData() async throws {
+        let store = InMemoryRecordStore()
+        for index in 0..<3 {
+            await store.insert(try protector.protect(Data("h\(index)".utf8), id: "h\(index)", policy: afterKill))
+        }
+        let before = await store.allRecords()
+        let reRanked = policy([classical, hybrid], sequence: 9, floor: .classical)
+        let migrator = RewrapMigrator(store: store, protector: protector)
+
+        let r = try report(try await migrator.runWindow(policy: reRanked, budget: 100))
+        XCTAssertEqual(r.target, classical)
+        XCTAssertEqual([r.rewrapped, r.remaining], [0, 0])
+        let after = await store.allRecords()
+        XCTAssertEqual(after, before, "records under the stronger, still-permitted suite stay there")
+        let retirable = try await migrator.retirableSuites(policy: reRanked)
+        XCTAssertEqual(retirable, [], "the X-Wing key must never be reported as safe to destroy here")
+    }
+
+    func testRecordsMoveDownOnlyWhenTheirSuiteIsNoLongerPermitted() async throws {
+        let store = InMemoryRecordStore()
+        await store.insert(try protector.protect(Data("x".utf8), id: "r0", policy: afterKill))
+        let hybridKilled = policy([classical], sequence: 9, floor: .classical)
+
+        let r = try report(try await RewrapMigrator(store: store, protector: protector).runWindow(policy: hybridKilled, budget: 10))
+        XCTAssertEqual(r.rewrapped, 1)
+        let record = await store.record("r0")
+        XCTAssertEqual(record?.wrap.suite, classical)
+        XCTAssertEqual(try protector.read(try XCTUnwrap(record)), Data("x".utf8))
+    }
+
     // MARK: Concurrency and cancellation
 
     func testSecondWindowWhileOneIsSuspendedReturnsAlreadyRunning() async throws {
@@ -294,13 +326,23 @@ final class RewrapMigratorTests: XCTestCase {
 
     // MARK: Key retirement
 
-    func testNothingIsRetirableWhileTheManifestIsStale() async throws {
+    /// Only permanently unusable suites are retirable: killed (tombstoned) or below the
+    /// floor. Deprecated, unlisted or stale-dropped suites may be permitted again.
+    func testOnlyKilledOrBelowFloorSuitesAreRetirable() async throws {
         let migrator = RewrapMigrator(store: InMemoryRecordStore(), protector: protector)
-        let fresh = try await migrator.retirableSuites(policy: afterKill)
-        XCTAssertEqual(fresh, [classical])
+        // classical unlisted, floor classical: not retirable (a later manifest may list it again)
+        let unlisted = try await migrator.retirableSuites(policy: policy([hybrid], sequence: 2, floor: .classical))
+        XCTAssertEqual(unlisted, [])
+        // the same, but the engine's tombstones say classical was killed
+        let killed = try await migrator.retirableSuites(policy: policy([hybrid], sequence: 2, floor: .classical), killed: [classical])
+        XCTAssertEqual(killed, [classical])
+        // below the (only-rising) floor: retirable, even while the manifest is stale
         let stale = EffectivePolicy(manifestSequence: 3, floor: .hybridPostQuantum, isStale: true, ranking: [hybrid])
-        let duringStaleness = try await migrator.retirableSuites(policy: stale)
-        XCTAssertEqual(duringStaleness, [])
+        let belowFloor = try await migrator.retirableSuites(policy: stale)
+        XCTAssertEqual(belowFloor, [classical])
+        // a killed suite that is somehow still permitted is never reported
+        let permitted = try await migrator.retirableSuites(policy: policy([hybrid, classical]), killed: [classical])
+        XCTAssertEqual(permitted, [])
     }
 
     func testSuiteBecomesRetirableOnlyOnceNoRecordReferencesIt() async throws {

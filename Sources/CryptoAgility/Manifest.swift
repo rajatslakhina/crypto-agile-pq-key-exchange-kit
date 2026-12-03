@@ -2,6 +2,11 @@ import CryptoKit
 import Foundation
 
 /// Server-side status of one suite.
+///
+/// Forward-compatible decoding: a status this build doesn't know (one a future
+/// server introduces) decodes as `deprecated(sunset: .distantPast)`, so the suite is
+/// unusable on this device but *not* tombstoned. The manifest is still accepted, so
+/// its kills and floor still apply instead of the device freezing on old policy.
 public enum SuiteStatus: Codable, Sendable, Equatable {
     /// May be negotiated and used for new data.
     case active
@@ -11,6 +16,39 @@ public enum SuiteStatus: Codable, Sendable, Equatable {
     /// Never negotiated again on this device. Kills are permanent: a later manifest
     /// cannot revive the suite (see ``PolicyEngine``).
     case killed
+
+    // Same wire shape Swift synthesises for this enum (`{"active":{}}`,
+    // `{"deprecated":{"sunset":…}}`, `{"killed":{}}`), so manifests signed by earlier
+    // versions decode unchanged.
+    private enum CodingKeys: String, CodingKey { case active, deprecated, killed }
+    private enum DeprecatedKeys: String, CodingKey { case sunset }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        if container.contains(.killed) {
+            self = .killed
+        } else if container.contains(.deprecated) {
+            let nested = try container.nestedContainer(keyedBy: DeprecatedKeys.self, forKey: .deprecated)
+            self = .deprecated(sunset: try nested.decode(Date.self, forKey: .sunset))
+        } else if container.contains(.active) {
+            self = .active
+        } else {
+            self = .deprecated(sunset: .distantPast)
+        }
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .active:
+            _ = container.nestedContainer(keyedBy: DeprecatedKeys.self, forKey: .active)
+        case .deprecated(let sunset):
+            var nested = container.nestedContainer(keyedBy: DeprecatedKeys.self, forKey: .deprecated)
+            try nested.encode(sunset, forKey: .sunset)
+        case .killed:
+            _ = container.nestedContainer(keyedBy: DeprecatedKeys.self, forKey: .killed)
+        }
+    }
 }
 
 /// The server's cipher-suite policy. The order of `entries` is the negotiation

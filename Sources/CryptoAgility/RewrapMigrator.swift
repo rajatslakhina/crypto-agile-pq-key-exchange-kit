@@ -22,9 +22,9 @@ public struct MigrationReport: Sendable, Equatable {
     public var discardedPending = 0
     /// Records whose re-wrap failed this window. They keep their old wrap and stay readable.
     public var failures: [String: CryptoAgilityError] = [:]
-    /// Scanned records that are still not on `target`. Includes failed records that
-    /// aren't on `target` yet; a failure on a record already on `target` appears only
-    /// in `failures`.
+    /// Scanned records that still have to move to `target` (see ``RewrapMigrator``
+    /// for which records move). Includes failed records that still have to move; a
+    /// failure on a record that doesn't appears only in `failures`.
     public var remaining = 0
     /// Records this window never looked at (non-zero only when cancelled).
     public var unscanned = 0
@@ -35,8 +35,13 @@ public struct MigrationReport: Sendable, Equatable {
     }
 }
 
-/// Moves every record's DEK wrap onto the policy's preferred suite, in bounded,
+/// Moves records' DEK wraps onto the policy's preferred suite, in bounded,
 /// resumable windows sized for `BGProcessingTask`.
+///
+/// A record moves if its current suite is no longer permitted, or the preferred
+/// suite is at least as strong. A manifest that re-ranks a weaker suite first (a
+/// pipeline bug, or a stolen signing key) never downgrades data already under a
+/// stronger permitted suite; only new data follows the ranking.
 ///
 /// Per record it unwraps the DEK, wraps it under the target suite, **verifies the new
 /// wrap opens to the same DEK**, stages it, then commits it. A window that stops
@@ -80,6 +85,11 @@ public actor RewrapMigrator {
         var report = MigrationReport(target: target)
         var work = 0
 
+        // A record still has to move if it isn't on the target and either its suite is
+        // no longer permitted or the target is at least as strong (see `needsMove`).
+        let stillToMove: (SuiteID) -> Bool = { current in
+            current != target && self.needsMove(current, to: target, policy: policy)
+        }
         let ids = try await store.recordIDs()
         for (index, id) in ids.enumerated() {
             if Task.isCancelled {
@@ -96,7 +106,7 @@ public actor RewrapMigrator {
                         // Leave the pending wrap for a later window; don't spend
                         // verification work this window can't commit.
                         report.stopReason = .budgetExhausted
-                        if record.wrap.suite != target { report.remaining += 1 }
+                        if stillToMove(record.wrap.suite) { report.remaining += 1 }
                         continue
                     }
                     if pendingIsValid(pending, for: record) {
@@ -105,7 +115,7 @@ public actor RewrapMigrator {
                             report.recoveredPending += 1
                         } catch {
                             report.failures[id] = .storeFailed(recordID: id)
-                            if record.wrap.suite != target { report.remaining += 1 }
+                            if stillToMove(record.wrap.suite) { report.remaining += 1 }
                         }
                         work += 1
                         continue
@@ -113,7 +123,7 @@ public actor RewrapMigrator {
                 }
                 guard work < budget else {
                     report.stopReason = .budgetExhausted
-                    if record.wrap.suite != target { report.remaining += 1 }
+                    if stillToMove(record.wrap.suite) { report.remaining += 1 }
                     continue
                 }
                 work += 1
@@ -121,14 +131,14 @@ public actor RewrapMigrator {
                     try await store.discardPendingWrap(for: id)
                 } catch {
                     report.failures[id] = .storeFailed(recordID: id)
-                    if record.wrap.suite != target { report.remaining += 1 }
+                    if stillToMove(record.wrap.suite) { report.remaining += 1 }
                     continue
                 }
                 report.discardedPending += 1
                 record.pendingWrap = nil
             }
 
-            guard record.wrap.suite != target else { continue }
+            guard stillToMove(record.wrap.suite) else { continue }
             guard work < budget else {
                 report.stopReason = .budgetExhausted
                 report.remaining += 1
@@ -162,22 +172,42 @@ public actor RewrapMigrator {
         return .ran(report)
     }
 
-    /// Suites the keyring holds a key for that the policy no longer permits and that
-    /// no record (current or pending wrap) in *this store* references.
+    /// Suites whose private keys can be destroyed: the keyring holds a key for them,
+    /// they are **permanently** unusable on this device, and no record (current or
+    /// pending wrap) in *this store* references them.
     ///
-    /// Returns nothing while `policy.isStale`: a stale manifest drops deprecated
-    /// suites only temporarily, and the next fresh one may permit them again. "Safe
-    /// to destroy" is with respect to this store's records only; if the same keyring
-    /// also opens envelopes (it publishes a `KeyBundle`), check those separately.
-    public func retirableSuites(policy: EffectivePolicy) async throws -> Set<SuiteID> {
-        guard !policy.isStale else { return [] }
-        var candidates = protector.keyring.suites.subtracting(policy.ranking)
+    /// Permanently unusable means killed (pass the engine's `tombstones` as `killed`)
+    /// or below `policy.floor`, which only ever rises. A suite that is merely
+    /// deprecated, unlisted, or dropped because the manifest is stale is *not*
+    /// reported: a later manifest may permit it again. With the default `killed: []`
+    /// only suites below the floor are reported. "Safe to destroy" covers this
+    /// store's records only; if the same keyring also opens envelopes (it publishes a
+    /// `KeyBundle`), check those separately.
+    public func retirableSuites(policy: EffectivePolicy, killed: Set<SuiteID> = []) async throws -> Set<SuiteID> {
+        var candidates = protector.keyring.suites.filter { id in
+            guard !policy.permits(id) else { return false }
+            if killed.contains(id) { return true }
+            guard let suite = protector.registry.suite(id) else { return false }
+            return suite.securityClass < policy.floor
+        }
         for id in try await store.recordIDs() {
             guard let record = try await store.record(id) else { continue }
             candidates.remove(record.wrap.suite)
             if let pending = record.pendingWrap { candidates.remove(pending.suite) }
         }
         return candidates
+    }
+
+    /// A record moves to the preferred suite only if its current suite is no longer
+    /// permitted, or the target is at least as strong. A re-rank that prefers a
+    /// weaker suite (for example a manifest signed with a stolen key ranking classical
+    /// first) never downgrades data that is already under a stronger permitted suite.
+    private func needsMove(_ current: SuiteID, to target: SuiteID, policy: EffectivePolicy) -> Bool {
+        guard policy.permits(current),
+              let currentSuite = protector.registry.suite(current),
+              let targetSuite = protector.registry.suite(target)
+        else { return true }
+        return targetSuite.securityClass >= currentSuite.securityClass
     }
 
     private func rewrap(_ record: ProtectedRecord, to target: SuiteID) throws -> WrappedKey {

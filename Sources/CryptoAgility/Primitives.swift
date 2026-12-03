@@ -49,6 +49,16 @@ public enum SecurityClass: String, Codable, Sendable, CaseIterable, Comparable {
     }
 
     public static func < (lhs: SecurityClass, rhs: SecurityClass) -> Bool { lhs.rank < rhs.rank }
+
+    /// Forward-compatible decoding: a class this build doesn't know (one a future
+    /// server introduces as a manifest's `minimumClass`) decodes as the strictest
+    /// class this build knows. The manifest is accepted rather than rejected, so its
+    /// kills still apply; the floor can't be satisfied more strictly than that by a
+    /// binary that doesn't know the newer class.
+    public init(from decoder: any Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = SecurityClass(rawValue: raw) ?? .hybridPostQuantum
+    }
 }
 
 /// Every failure the library reports. Each case is a distinct, actionable outcome;

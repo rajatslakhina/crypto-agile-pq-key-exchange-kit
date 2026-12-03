@@ -59,7 +59,9 @@ flowchart LR
 | A window killed between its two writes is finished by the next one; a corrupt or stale pending wrap is discarded and redone. | `testWindowKilledBetweenStageAndCommitIsRecoveredByTheNextWindow`, `testPendingWrapThatOpensToADifferentKeyIsDiscardedAndRedone`, `testPendingWrapForAStaleTargetIsDiscarded` |
 | Only one migration window runs at a time; a second call while one is suspended mid-window returns `.alreadyRunning`. | `testSecondWindowWhileOneIsSuspendedReturnsAlreadyRunning` |
 | Cancellation (a `BGProcessingTask` expiring) stops the window; a later window finishes the job. | `testCancellationStopsTheWindowAndALaterWindowFinishes` |
-| An old key is reported safe to destroy only once no record references it. | `testSuiteBecomesRetirableOnlyOnceNoRecordReferencesIt` |
+| An old key is reported safe to destroy only once its suite is permanently unusable (killed, or below the only-rising floor) and no record references it. A deprecated, unlisted or stale-dropped suite is never reported, because a later manifest may permit it again. | `testSuiteBecomesRetirableOnlyOnceNoRecordReferencesIt`, `testOnlyKilledOrBelowFloorSuitesAreRetirable` |
+| A manifest that ranks a weaker suite first never downgrades stored data: a record moves only if its suite is no longer permitted or the target is at least as strong (the deliberately broken input is a signed re-rank of classical above X-Wing). | `testReRankPreferringAWeakerSuiteNeverDowngradesStoredData`, `testRecordsMoveDownOnlyWhenTheirSuiteIsNoLongerPermitted` |
+| Manifests from a newer server don't freeze older apps: an unknown status makes that suite unusable without killing it, and an unknown floor class reads as the strictest class this build knows. The wire format is unchanged from earlier releases. | `testUnknownStatusAndClassFromAFutureServerAreAcceptedConservatively`, `testStatusWireFormatMatchesEarlierReleasesExactly` |
 
 ## Design decisions and the alternatives I rejected
 
@@ -76,6 +78,8 @@ flowchart LR
 **Bind the negotiation into the HPKE key schedule.** The suite, the sender's manifest sequence, the sender's supported list and the recipient's bundle digest all go into HPKE's `info`. If an attacker changes any of them, decryption fails; no separate MAC or signature over the offer is needed. On top of that, when both sides evaluated the same manifest, the recipient recomputes which suite the sender *should* have picked, given the supported list the sender declared, and rejects anything weaker. I rejected running that check across different manifests: a sender on an older manifest can legitimately rank suites differently. In that case the message is accepted only if the recipient's own policy permits the suite, and it comes back with an advisory.
 
 **Re-wrap the 32-byte key, not the data.** Each record's content is encrypted once with a random AES-256-GCM key, and only that key is sealed with a suite. Changing suites costs one KEM operation per record, however large the record is. Rejected: re-encrypting content, which is slow, battery-hungry and risks corrupting data in a background task.
+
+**Data at rest only moves up.** New data always follows the manifest's ranking, but existing records move to the preferred suite only if their own suite is no longer permitted or the preferred one is at least as strong. A signed re-rank that puts a weaker suite first (a pipeline bug, or a stolen key) therefore can't quietly downgrade data that is already under a stronger permitted suite, and the stronger key is never reported as safe to destroy while it is still permitted.
 
 **Two writes per record, verified first.** Unwrap, re-wrap, check the new wrap opens to the same key, stage it, commit it. A window that dies between stage and commit leaves a verified pending wrap that the next window commits. A store write that fails is recorded against that record and the window moves on.
 
@@ -102,14 +106,15 @@ flowchart LR
   **The flags are signals, not verdicts.** All three can also be true legitimately: after a build retires the anchor that signed the last manifest (the compiled baseline is then older than the stored ratchets), or when a signed manifest tries to revive a kill or lower the floor. Resetting the store would discard genuine ratchets too and could revive killed suites. So never reset automatically: fetch the latest manifest first, and reset only after out-of-band confirmation.
 
   Two kinds of tampering can't be detected. Deleting stored state falls back to the compiled baseline. Replacing it with an older but genuinely signed state (with that state's own ratchets) rolls the device back to that manifest until its next fetch.
-- **A stolen signing key can still do damage.** It can kill suites (denial of service) and re-rank suites that are still permitted. It can't revive a kill or lower the floor on a device that has already seen them.
+- **A stolen signing key can still do damage.** It can kill suites (denial of service) and re-rank suites that are still permitted, which moves *new* seals and records to a weaker permitted suite until the next honest manifest; the compiled floor is the only guard against that, so ship `.hybridPostQuantum` once every peer supports it. It can't downgrade records already under a stronger permitted suite, revive a kill, or lower the floor on a device that has already seen them.
+- **Forward compatibility is conservative.** A status this build doesn't know makes that suite unusable (not killed); a `minimumClass` it doesn't know is treated as the strictest class it knows. New suite ids are simply skipped until a build registers them. A newer server can therefore always reach old clients with kills, but a genuinely new security class only takes effect in builds that know it.
 - **Keys aren't persisted or zeroised.** `SuitePrivateKey` is plain `Data` in memory. Store it in the Keychain, ideally wrapped by a Secure Enclave key.
 - **Each migration window reads every record** to report an exact `remaining` count. That's fine for thousands of records. For millions, add a "needs migration" index to your store.
 
 ## Using it
 
 ```swift
-.package(url: "https://github.com/rajatslakhina/crypto-agile-pq-key-exchange-kit.git", from: "1.9.0")
+.package(url: "https://github.com/rajatslakhina/crypto-agile-pq-key-exchange-kit.git", from: "1.10.0")
 ```
 
 ```swift
@@ -142,9 +147,9 @@ task.expirationHandler = { window.cancel() }
 
 ## Verification
 
-- `swift build -Xswiftc -warnings-as-errors` and `swift test -Xswiftc -warnings-as-errors` on a clean tree: **108 tests, 0 failures** (95 in `CryptoAgilityTests`, 13 in `CryptoAgilityUITests`). Run locally with Xcode 27.2 / Swift 6.4.2 on macOS 27.2.1.
+- `swift build -Xswiftc -warnings-as-errors` and `swift test -Xswiftc -warnings-as-errors` on a clean tree: **112 tests, 0 failures** (99 in `CryptoAgilityTests`, 13 in `CryptoAgilityUITests`). Run locally with Xcode 27.2 / Swift 6.4.2 on macOS 27.2.1.
 - `xcodebuild -scheme CryptoAgility-Package -destination 'generic/platform=iOS Simulator' build` succeeds, locally and in CI.
-- CI: [GitHub Actions](https://github.com/rajatslakhina/crypto-agile-pq-key-exchange-kit/actions) runs two jobs on `macos-26` for every push to `main` and every pull request: `swift build` + `swift test` with warnings as errors (the full 108 tests), and an `xcodebuild` build for the iOS Simulator. The workflow uses the runner image's default Xcode, and each run's log records which one.
+- CI: [GitHub Actions](https://github.com/rajatslakhina/crypto-agile-pq-key-exchange-kit/actions) runs two jobs on `macos-26` for every push to `main` and every pull request: `swift build` + `swift test` with warnings as errors (the full 112 tests), and an `xcodebuild` build for the iOS Simulator. The workflow uses the runner image's default Xcode, and each run's log records which one.
 
 ## License
 

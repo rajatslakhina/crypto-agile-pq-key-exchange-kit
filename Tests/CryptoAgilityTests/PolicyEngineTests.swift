@@ -301,6 +301,44 @@ final class PolicyEngineTests: XCTestCase {
         XCTAssertFalse(notFlagged)
     }
 
+    /// Forward compatibility: a status or class a future server introduces must not
+    /// freeze old clients. The manifest is accepted; the unknown-status suite is
+    /// unusable but not tombstoned, and an unknown floor class reads as the strictest
+    /// class this build knows.
+    func testUnknownStatusAndClassFromAFutureServerAreAcceptedConservatively() async throws {
+        let e = try engine(baseline: manifest(1, [(hybrid, .active), (classical, .active)]))
+        let json = """
+        {"entries":[{"status":{"active":{}},"suite":"\(hybrid.rawValue)"},{"status":{"paused":{"until":"2027-01-01T00:00:00Z"}},"suite":"\(classical.rawValue)"}],
+         "expiresAt":"2027-01-16T08:00:00Z","issuedAt":"2027-01-15T07:59:00Z","minimumClass":"pq-only","sequence":2}
+        """
+        let outcome = try await e.accept(signer.sign(payload: Data(json.utf8)))
+        XCTAssertEqual(outcome, .applied(sequence: 2, ignored: []))
+        let ranking = await e.effectivePolicy().ranking
+        XCTAssertEqual(ranking, [hybrid])
+        let tombstones = await e.tombstones
+        XCTAssertEqual(tombstones, [], "an unknown status is not a kill")
+        let floor = await e.effectiveFloor
+        XCTAssertEqual(floor, .hybridPostQuantum)
+    }
+
+    func testStatusWireFormatMatchesEarlierReleasesExactly() throws {
+        let sunset = Date(timeIntervalSince1970: 1_800_000_000)
+        let cases: [(SuiteStatus, String)] = [
+            (.active, #"{"active":{}}"#),
+            (.killed, #"{"killed":{}}"#),
+            (.deprecated(sunset: sunset), #"{"deprecated":{"sunset":"2027-01-15T08:00:00Z"}}"#),
+        ]
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        for (status, wire) in cases {
+            XCTAssertEqual(String(decoding: try encoder.encode(status), as: UTF8.self), wire)
+            XCTAssertEqual(try decoder.decode(SuiteStatus.self, from: Data(wire.utf8)), status)
+        }
+    }
+
     func testSignerRefusesToMintAManifestThatListsASuiteTwice() {
         XCTAssertThrows(.manifestMalformed, try signer.sign(manifest(2, [(hybrid, .active), (hybrid, .killed)])))
     }
