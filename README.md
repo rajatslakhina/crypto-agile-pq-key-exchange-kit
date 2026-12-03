@@ -42,7 +42,7 @@ flowchart LR
 | A manifest is applied only if **both** its Ed25519 and its ML-DSA-65 signature verify against the same pinned anchor. One genuine signature plus one forged one is rejected, in both directions. | `testManifestWithOnlyOneGenuineSignatureIsRejectedEitherWay` |
 | Signatures are domain-separated: a signature over the bare payload, without the context string, doesn't verify. | `testSignaturesOverTheBarePayloadWithoutTheContextDoNotVerify` |
 | Sequence numbers never go backwards, across relaunches too, and a second manifest with the current sequence is rejected. | `testLowerSequenceIsRejectedAsRollback`, `testStateSurvivesRelaunchIncludingRollbackProtectionAndTombstones`, `testByteIdenticalReplayIsANoOpButADifferentManifestWithTheSameSequenceIsRejected` |
-| Ratchets and rollback protection survive a later build that drops the old signing anchor: the stored manifest stops being used, but its tombstones, floor and highest sequence are kept. A store that fails to load fails initialisation instead of being overwritten. | `testRatchetsAndRollbackProtectionSurviveDroppingTheOldAnchor`, `testStoredManifestFromAnUnpinnedIdentityIsNotUsedButItsRatchetsStillApply`, `testAStoreThatFailsToLoadFailsInitialisationInsteadOfBeingOverwritten` |
+| Ratchets and rollback protection survive a later build that drops the old signing anchor: the stored manifest stops being used, but its tombstones, floor and highest sequence are kept. (`highestSequence` exists in state written by v1.3.0 or later; an app upgrading from ≤ v1.2 should launch once with the old anchor still pinned before retiring it.) A store that fails to load fails initialisation instead of being overwritten. | `testRatchetsAndRollbackProtectionSurviveDroppingTheOldAnchor`, `testStoredManifestFromAnUnpinnedIdentityIsNotUsedButItsRatchetsStillApply`, `testAStoreThatFailsToLoadFailsInitialisationInsteadOfBeingOverwritten` |
 | **Kills are permanent.** A validly signed manifest that revives a killed suite is applied for everything else; the revival is ignored and reported. | `testKillIsPermanentEvenAgainstAValidlySignedRevival` |
 | **The floor only rises**, and the compiled-in floor beats any manifest. | `testFloorOnlyRises`, `testCompiledFloorOverridesAPermissiveManifest` |
 | A stale (expired) manifest only tightens policy: deprecated suites stop working, active ones keep working, so an offline app never bricks. | `testStaleManifestDropsDeprecatedSuitesButKeepsActiveOnes`, `testExpiredBaselineIsTrustedButEvaluatesAsStale` |
@@ -89,10 +89,11 @@ flowchart LR
 - **Not audited.** CryptoKit provides every primitive (HPKE, X-Wing, ML-DSA, Ed25519, AES-GCM). This package is policy and protocol glue around them, and it hasn't had an independent cryptographic review.
 - **"No App Store release" applies to suites already in the binary.** A manifest can rank, deprecate and kill suites the binary registers; it can't add new code. Today CryptoKit exposes one hybrid HPKE KEM (X-Wing), so if X-Wing itself had to be killed, its replacement would need an app update. The architecture makes that update one new `CipherSuite` type plus a manifest change.
 - **No forward secrecy, no sender authentication.** Envelopes are single-shot HPKE base mode to a recipient's static key. Anyone can seal to a recipient, and a stolen recipient private key opens every past message sealed to it. Use this to choose suites for something like a key-establishment or ratcheting protocol, not as a messaging protocol by itself.
+- **The downgrade check stops tampering, not substitution.** A man-in-the-middle who drops a message can seal a fresh envelope that claims an older manifest and a classical-only sender. The recipient accepts it, with a `manifestMismatch` advisory, for as long as its own policy still permits classical. Killing classical (manifest #3 in the demo) is what closes that door; treat the advisory as a signal, not as noise.
 - **No replay protection for envelopes.** Track message ids at the application layer.
 - **Bundle authenticity is your identity layer's job.** The library detects a bundle altered in transit (the digest is bound into every envelope), but it can't tell you a bundle belongs to who it claims.
 - **The device clock is trusted** for manifest expiry and deprecation sunsets. Winding the clock back can stretch a deprecated suite's life. It can't revive a killed suite or lower the floor.
-- **Rollback protection is only as durable as `PolicyStateStore`.** The package ships an in-memory store. In an app, use the Keychain. If the state is *wiped*, the device falls back to the compiled baseline (tombstones from the baseline survive; later ones don't). If it is *unreadable*, `PolicyEngine.init` throws rather than overwrite it, and the app must decide what to do. Stored ratchets aren't signed: anyone who can write the app's Keychain items can delete them, but nobody can use them to loosen policy.
+- **Rollback protection is only as durable as `PolicyStateStore`.** The package ships an in-memory store. In an app, use the Keychain. If the state is *wiped*, the device falls back to the compiled baseline (tombstones from the baseline survive; later ones don't). If it is *unreadable*, `PolicyEngine.init` throws rather than overwrite it, and the app must decide what to do. Stored ratchets aren't signed. Anyone who can write the app's Keychain items can delete them, or inflate `highestSequence` so that every later manifest is rejected as a rollback: a freeze that blocks future kills. Nobody can use them to revive a kill or lower the floor. `PolicyEngine.hasUnverifiedHighWater` (or a `manifestRollback` whose `current` exceeds `currentManifest.sequence`) is how an app detects that freeze and decides whether to reset the store.
 - **A stolen signing key can still do damage.** It can kill suites (denial of service) and re-rank suites that are still permitted. It can't revive a kill or lower the floor on a device that has already seen them.
 - **Keys aren't persisted or zeroised.** `SuitePrivateKey` is plain `Data` in memory. Store it in the Keychain, ideally wrapped by a Secure Enclave key.
 - **Each migration window reads every record** to report an exact `remaining` count. That's fine for thousands of records. For millions, add a "needs migration" index to your store.
@@ -100,7 +101,7 @@ flowchart LR
 ## Using it
 
 ```swift
-.package(url: "https://github.com/rajatslakhina/crypto-agile-pq-key-exchange-kit.git", from: "1.3.0")
+.package(url: "https://github.com/rajatslakhina/crypto-agile-pq-key-exchange-kit.git", from: "1.4.0")
 ```
 
 ```swift
@@ -132,9 +133,9 @@ task.expirationHandler = { window.cancel() }
 
 ## Verification
 
-- `swift build -Xswiftc -warnings-as-errors` and `swift test -Xswiftc -warnings-as-errors` on a clean tree: **89 tests, 0 failures** (81 in `CryptoAgilityTests`, 8 in `CryptoAgilityUITests`). Run locally with Xcode 27.2 / Swift 6.4.2 on macOS 27.2.
+- `swift build -Xswiftc -warnings-as-errors` and `swift test -Xswiftc -warnings-as-errors` on a clean tree: **92 tests, 0 failures** (83 in `CryptoAgilityTests`, 9 in `CryptoAgilityUITests`). Run locally with Xcode 27.2 / Swift 6.4.2 on macOS 27.2.1.
 - `xcodebuild -scheme CryptoAgility-Package -destination 'generic/platform=iOS Simulator' build` succeeds.
-- CI: [GitHub Actions](https://github.com/rajatslakhina/crypto-agile-pq-key-exchange-kit/actions) runs two jobs on `macos-26` (Xcode 26.6, Swift 6.3.3) for every push to `main` and every pull request: `swift build` + `swift test` with warnings as errors (the full 89 tests), and an `xcodebuild` build for the iOS Simulator.
+- CI: [GitHub Actions](https://github.com/rajatslakhina/crypto-agile-pq-key-exchange-kit/actions) runs two jobs on `macos-26` for every push to `main` and every pull request: `swift build` + `swift test` with warnings as errors (the full 92 tests), and an `xcodebuild` build for the iOS Simulator. The workflow uses the runner image's default Xcode; for v1.4.0 that was Xcode 26.6 / Swift 6.3.3.
 
 ## License
 

@@ -247,6 +247,22 @@ final class PolicyEngineTests: XCTestCase {
         XCTAssertEqual(outcome, .applied(sequence: 6, ignored: []))
     }
 
+    /// Stored ratchets aren't signed. An inflated high-water mark can't loosen
+    /// policy, but it does freeze updates; the engine must make that detectable.
+    func testInflatedStoredHighWaterFreezesUpdatesDetectably() async throws {
+        let stored = PolicyState(manifest: try signer.sign(m1), tombstones: [], floor: .classical, highestSequence: .max)
+        let e = try engine(store: InMemoryPolicyStateStore(stored))
+        let flagged = await e.hasUnverifiedHighWater
+        XCTAssertTrue(flagged)
+        await assertThrowsAsync(.manifestRollback(current: .max, offered: 2)) { try await e.accept(self.signer.sign(manifest(2, [(hybrid, .active)]))) }
+        let current = await e.currentManifest.sequence
+        XCTAssertEqual(current, 1, "the error's `current` exceeds the verified manifest, which is how an app tells a freeze from a real rollback")
+
+        let healthy = try engine()
+        let notFlagged = await healthy.hasUnverifiedHighWater
+        XCTAssertFalse(notFlagged)
+    }
+
     func testAStoreThatFailsToLoadFailsInitialisationInsteadOfBeingOverwritten() throws {
         final class UnreadableStore: PolicyStateStore {
             let saves = Mutex(0)

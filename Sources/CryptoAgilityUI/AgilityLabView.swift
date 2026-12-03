@@ -110,8 +110,9 @@ public struct AgilityLabView: View {
     ///   - configuration: Compiled-in settings owned by the host app.
     ///   - initialTab: Tab to open on launch.
     ///   - autoRunWindows: Background windows to run on appear (for screenshots).
-    ///   - scrollTarget: A row id (`LabRow.id`) to scroll to once data is ready,
-    ///     so a screenshot can show the end of a list.
+    ///   - scrollTarget: A row id (`LabRow.id`, or `"retirable"` on the Re-wrap
+    ///     screen) to scroll to once data is ready, so a screenshot can show the
+    ///     end of a list.
     public init(configuration: LabConfiguration, initialTab: LabTab = .negotiation, autoRunWindows: Int = 0, scrollTarget: String? = nil) {
         _lab = State(initialValue: AgilityLab(configuration: configuration))
         _tab = State(initialValue: initialTab)
@@ -128,7 +129,7 @@ public struct AgilityLabView: View {
                 NavigationStack { scrolling(attackList).navigationTitle("Attacks").navigationBarTitleDisplayModeInline() }
             }
             Tab("Re-wrap", systemImage: "key.horizontal", value: LabTab.rewrap) {
-                NavigationStack { rewrapList.navigationTitle("Data at rest").navigationBarTitleDisplayModeInline() }
+                NavigationStack { scrolling(rewrapList).navigationTitle("Data at rest").navigationBarTitleDisplayModeInline() }
             }
         }
         .task {
@@ -137,12 +138,17 @@ public struct AgilityLabView: View {
         }
     }
 
-    /// Scrolls `content` to `scrollTarget` once the lab has its data.
+    /// Scrolls `content` to `scrollTarget` once the lab has its data, and again
+    /// after each background window (whose results can change the list's length).
     private func scrolling(_ content: some View) -> some View {
         ScrollViewReader { proxy in
-            content.onChange(of: lab.isPrepared) { _, prepared in
-                if prepared, let scrollTarget { proxy.scrollTo(scrollTarget, anchor: .bottom) }
-            }
+            content
+                .onChange(of: lab.isPrepared) { _, prepared in
+                    if prepared, let scrollTarget { proxy.scrollTo(scrollTarget, anchor: .bottom) }
+                }
+                .onChange(of: lab.migration.windowsRun) { _, _ in
+                    if let scrollTarget { proxy.scrollTo(scrollTarget, anchor: .bottom) }
+                }
         }
     }
 
@@ -250,19 +256,20 @@ public struct AgilityLabView: View {
                 LabeledContent("Still on classical", value: "\(lab.migration.onClassical)")
                 LabeledContent("Windows run", value: "\(lab.migration.windowsRun)")
             }
-            Section("Invariants") {
-                LabeledContent("Notes readable", value: "\(lab.migration.readable) of \(lab.migration.total)")
-                LabeledContent("Note ciphertext changed", value: "\(lab.migration.contentChanged)")
-                LabeledContent("Interrupted re-wraps", value: "\(lab.migration.pending)")
-                LabeledContent("Keys safe to destroy",
-                               value: lab.migration.retirable.isEmpty ? "none yet" : lab.migration.retirable.map(LabScenario.name).joined(separator: ", "))
-            }
             if let report = lab.lastReport {
                 Section("Last window") {
                     LabeledContent("Re-wrapped", value: "\(report.rewrapped)")
                     LabeledContent("Remaining", value: "\(report.remaining)")
                     LabeledContent("Stopped because", value: Self.reason(report.stopReason))
                 }
+            }
+            Section("Invariants") {
+                LabeledContent("Notes readable", value: "\(lab.migration.readable) of \(lab.migration.total)")
+                LabeledContent("Note ciphertext changed", value: "\(lab.migration.contentChanged)")
+                LabeledContent("Interrupted re-wraps", value: "\(lab.migration.pending)")
+                LabeledContent("Keys safe to destroy",
+                               value: lab.migration.retirable.isEmpty ? "none yet" : lab.migration.retirable.map(LabScenario.name).joined(separator: ", "))
+                    .id("retirable")
             }
         }
         .compactSectionSpacing()

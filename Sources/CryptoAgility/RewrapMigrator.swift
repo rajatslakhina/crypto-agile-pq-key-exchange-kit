@@ -99,7 +99,7 @@ public actor RewrapMigrator {
                             report.recoveredPending += 1
                         } catch {
                             report.failures[id] = .storeFailed(recordID: id)
-                            report.remaining += 1
+                            if record.wrap.suite != target { report.remaining += 1 }
                         }
                         work += 1
                         continue
@@ -109,7 +109,7 @@ public actor RewrapMigrator {
                     try await store.discardPendingWrap(for: id)
                 } catch {
                     report.failures[id] = .storeFailed(recordID: id)
-                    report.remaining += 1
+                    if record.wrap.suite != target { report.remaining += 1 }
                     continue
                 }
                 report.discardedPending += 1

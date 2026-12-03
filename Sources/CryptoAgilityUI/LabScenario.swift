@@ -7,14 +7,18 @@ public struct LabConfiguration: Sendable, Equatable {
     /// The weakest class this build will ever use, whatever a manifest says.
     public var compiledFloor: SecurityClass
     /// How many stored records to create under the classical suite before the kill.
-    /// The initializer clamps negatives to zero, and so does every use site.
+    /// Clamped to `0...maximumRecordCount` by the initializer and at every use site.
     public var recordCount: Int
     /// Work units per simulated background window. Negative values act as zero.
     public var windowBudget: Int
 
+    /// The largest `recordCount` the lab will seed; each record costs one HPKE seal
+    /// at launch and stays in memory.
+    public static let maximumRecordCount = 10_000
+
     public init(compiledFloor: SecurityClass = .classical, recordCount: Int = 120, windowBudget: Int = 40) {
         self.compiledFloor = compiledFloor
-        self.recordCount = max(0, recordCount)
+        self.recordCount = min(max(0, recordCount), Self.maximumRecordCount)
         self.windowBudget = max(0, windowBudget)
     }
 }
@@ -363,7 +367,7 @@ public actor LabScenario {
     private func performSeeding() async throws {
         try await preparePolicies()
         guard let classicalEra = currentPolicies.first else { return }
-        for index in 0..<max(0, configuration.recordCount) {
+        for index in 0..<min(max(0, configuration.recordCount), LabConfiguration.maximumRecordCount) {
             let digits = String(index)
             let id = "note-" + String(repeating: "0", count: max(0, 4 - digits.count)) + digits
             let plaintext = Data("Private note \(index)".utf8)

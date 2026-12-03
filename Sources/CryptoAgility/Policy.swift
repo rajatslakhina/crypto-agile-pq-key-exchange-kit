@@ -218,6 +218,16 @@ public actor PolicyEngine {
     public var currentManifest: SuiteManifest { current }
     public var tombstones: Set<SuiteID> { state.tombstones }
     public var highestSequence: UInt64 { state.highestSequence }
+
+    /// True when the rollback high-water mark comes from stored state rather than
+    /// from the current, verified manifest — for example after the anchor that
+    /// signed the last manifest was retired. In that state every manifest at or
+    /// below `highestSequence` is rejected as `manifestRollback(current:
+    /// highestSequence, ...)`. If the stored state was tampered with (an inflated
+    /// sequence), this is how the app detects the resulting freeze: compare the
+    /// error's `current` with `currentManifest.sequence`, or check this flag, and
+    /// decide whether to reset the store.
+    public var hasUnverifiedHighWater: Bool { state.highestSequence > current.sequence }
     public var effectiveFloor: SecurityClass { max(compiledFloor, state.floor) }
 
     public func effectivePolicy() -> EffectivePolicy {

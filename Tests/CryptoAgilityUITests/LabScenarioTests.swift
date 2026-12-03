@@ -92,8 +92,11 @@ final class LabScenarioTests: XCTestCase {
         let scenario = try LabScenario(configuration: LabConfiguration(recordCount: 6, windowBudget: 6))
         async let report = scenario.runWindow()
         async let snapshot = scenario.migrationSnapshot()
-        _ = try await (report, snapshot)
+        let (window, _) = try await (report, snapshot)
         let after = try await scenario.migrationSnapshot()
+        // A second seeding pass would have re-inserted classical records after the window ran.
+        XCTAssertEqual(window?.rewrapped, 6)
+        XCTAssertEqual(after.onHybrid, 6)
         XCTAssertEqual(after.total, 6)
         XCTAssertEqual(after.contentChanged, 0)
         XCTAssertEqual(after.readable, 6)
@@ -108,6 +111,11 @@ final class LabScenarioTests: XCTestCase {
         XCTAssertEqual(snapshot.total, 0)
         let report = try await scenario.runWindow()
         XCTAssertEqual(report?.rewrapped, 0)
+    }
+
+    func testRecordCountIsCappedSoTheLabCannotGrowWithoutBound() {
+        XCTAssertEqual(LabConfiguration(recordCount: 10_000_000).recordCount, LabConfiguration.maximumRecordCount)
+        XCTAssertEqual(LabConfiguration.maximumRecordCount, 10_000)
     }
 
     func testConfigurationClampsNegativeCountsToZero() {

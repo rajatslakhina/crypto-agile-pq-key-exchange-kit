@@ -190,6 +190,18 @@ final class RewrapMigratorTests: XCTestCase {
         XCTAssertEqual(r.stopReason, .completed)
     }
 
+    func testFailedDiscardOnAnAlreadyMigratedRecordIsNotCountedAsRemaining() async throws {
+        let inner = InMemoryRecordStore()
+        let record = try protector.protect(Data("x".utf8), id: "r0", policy: afterKill)
+        await inner.insert(record)
+        let dek = try protector.unwrap(record.wrap, recordID: "r0")
+        await inner.stagePendingWrap(try protector.wrap(dek, recordID: "r0", suite: classical), for: "r0")
+
+        let r = try report(try await RewrapMigrator(store: DiscardFailingStore(inner: inner), protector: protector).runWindow(policy: afterKill, budget: 10))
+        XCTAssertEqual(r.failures, ["r0": .storeFailed(recordID: "r0")])
+        XCTAssertEqual(r.remaining, 0, "the record is already on the target suite")
+    }
+
     func testPendingWrapForAStaleTargetIsDiscarded() async throws {
         let store = InMemoryRecordStore()
         let record = try protector.protect(Data("x".utf8), id: "r0", policy: afterKill)
