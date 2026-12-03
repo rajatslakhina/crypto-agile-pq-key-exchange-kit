@@ -123,6 +123,18 @@ final class EnvelopeTests: XCTestCase {
         XCTAssertEqual(opened.advisory, .manifestMismatch(sender: 1, recipient: 2))
     }
 
+    /// Pins the documented limit: HPKE base mode doesn't authenticate the sender, so a
+    /// fresh classical-only envelope claiming the recipient's own manifest is accepted
+    /// with no advisory while the recipient's policy still permits classical. Killing
+    /// classical is what closes it.
+    func testFreshClassicalOnlyEnvelopeClaimingTheRecipientsManifestIsAcceptedWithoutAdvisory() throws {
+        let impostor = policy([classical], sequence: both.manifestSequence)
+        let opened = try EnvelopeOpener().open(try seal(impostor), with: server, policy: both)
+        XCTAssertEqual(opened.suite, classical)
+        XCTAssertNil(opened.advisory)
+        XCTAssertThrows(.suiteNotPermitted(classical), try EnvelopeOpener().open(try seal(policy([classical], sequence: 3)), with: server, policy: policy([hybrid], sequence: 3)))
+    }
+
     func testRecipientRejectsASuiteItsPolicyKilledEvenIfTheCryptoIsValid() throws {
         let staleSender = policy([classical], sequence: 2)
         let recipientAfterKill = policy([hybrid], sequence: 3)

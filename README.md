@@ -51,7 +51,7 @@ flowchart LR
 | A man-in-the-middle who strips the hybrid key from the recipient's bundle is detected, even if they also forge the digest field. | `testStrippingTheHybridKeyFromTheBundleInTransitIsDetected`, `testStrippingAndForgingTheDigestFieldStillFailsBecauseTheDigestIsInTheKeySchedule` |
 | Editing the sender's supported list, manifest sequence or suite label in transit makes decryption fail. | `testEditingTheSendersSupportedListInTransitFailsDecryption`, `testEditingTheManifestSequenceInTransitFailsDecryption`, `testRelabellingTheSuiteFailsDecryption` |
 | A sender that leaves the bundle digest out of the transcript is rejected (the deliberately broken sender). | `testASenderThatOmitsTheBundleDigestFromTheTranscriptIsRejected` |
-| Under the same manifest, a sender that picks a weaker suite than both sides support is rejected. | `testSenderChoosingAWeakerSuiteUnderTheSameManifestIsRejected` |
+| Under the same manifest, a sender that declares support for a stronger mutual suite but picks a weaker one is rejected. (This catches a buggy or edited sender, not an impostor; see Limits.) | `testSenderChoosingAWeakerSuiteUnderTheSameManifestIsRejected` |
 | The recipient enforces its own policy: a killed suite is rejected even when the cryptography is valid. | `testRecipientRejectsASuiteItsPolicyKilledEvenIfTheCryptoIsValid` |
 | The hybrid suite really is X-Wing: 1216-byte public keys and 1120-byte encapsulations (ML-KEM-768 plus X25519), against 32 and 32 for the classical suite. | `testHybridSuiteCarriesMLKEM768SizedKeysAndEncapsulations` |
 | Migration never rewrites content ciphertext. Structurally, `RecordStore` has no method that could; behaviourally, the bytes are compared after migration. | `testFullMigrationMovesEveryWrapAndNeverRewritesContent` |
@@ -73,7 +73,7 @@ flowchart LR
 
 **A stale manifest tightens policy and never bricks the app.** Expiry exists to defeat freeze attacks (holding a device on an old manifest). Blocking all crypto on expiry would turn a network outage into a hard failure, so instead deprecated suites stop working and active suites carry on.
 
-**Bind the negotiation into the HPKE key schedule.** The suite, the sender's manifest sequence, the sender's supported list and the recipient's bundle digest all go into HPKE's `info`. If an attacker changes any of them, decryption fails; no separate MAC or signature over the offer is needed. On top of that, when both sides evaluated the same manifest, the recipient recomputes which suite the sender *should* have picked and rejects anything weaker. I rejected running that check across different manifests: a sender on an older manifest can legitimately rank suites differently. In that case the message is accepted only if the recipient's own policy permits the suite, and it comes back with an advisory.
+**Bind the negotiation into the HPKE key schedule.** The suite, the sender's manifest sequence, the sender's supported list and the recipient's bundle digest all go into HPKE's `info`. If an attacker changes any of them, decryption fails; no separate MAC or signature over the offer is needed. On top of that, when both sides evaluated the same manifest, the recipient recomputes which suite the sender *should* have picked, given the supported list the sender declared, and rejects anything weaker. I rejected running that check across different manifests: a sender on an older manifest can legitimately rank suites differently. In that case the message is accepted only if the recipient's own policy permits the suite, and it comes back with an advisory.
 
 **Re-wrap the 32-byte key, not the data.** Each record's content is encrypted once with a random AES-256-GCM key, and only that key is sealed with a suite. Changing suites costs one KEM operation per record, however large the record is. Rejected: re-encrypting content, which is slow, battery-hungry and risks corrupting data in a background task.
 
@@ -90,10 +90,10 @@ flowchart LR
 - **Not audited.** CryptoKit provides every primitive (HPKE, X-Wing, ML-DSA, Ed25519, AES-GCM). This package is policy and protocol glue around them, and it hasn't had an independent cryptographic review.
 - **"No App Store release" applies to suites already in the binary.** A manifest can rank, deprecate and kill suites the binary registers; it can't add new code. Today CryptoKit exposes one hybrid HPKE KEM (X-Wing), so if X-Wing itself had to be killed, its replacement would need an app update. The architecture makes that update one new `CipherSuite` type plus a manifest change.
 - **No forward secrecy, no sender authentication.** Envelopes are single-shot HPKE base mode to a recipient's static key. Anyone can seal to a recipient, and a stolen recipient private key opens every past message sealed to it. Use this to choose suites for something like a key-establishment or ratcheting protocol, not as a messaging protocol by itself.
-- **The downgrade check stops tampering, not substitution.** A man-in-the-middle who drops a message can seal a fresh envelope that claims an older manifest and a classical-only sender. The recipient accepts it, with a `manifestMismatch` advisory, for as long as its own policy still permits classical. Killing classical (manifest #3 in the demo) is what closes that door; treat the advisory as a signal, not as noise.
+- **The downgrade check stops tampering, not substitution.** HPKE base mode doesn't authenticate the sender, so the header fields are bound to whoever sealed the envelope, not proven to come from a particular peer. A man-in-the-middle who drops a message can seal a fresh one that claims any manifest sequence, including the recipient's own, and a classical-only supported list. If it claims the recipient's sequence, it is accepted with **no advisory**, because it is indistinguishable from a genuine classical-only sender. Otherwise it carries `manifestMismatch`. The downgrade check only catches an honest sender's envelope being edited, or a sender that declares a stronger mutual suite and then picks a weaker one. What closes the door is killing classical (manifest #3 in the demo); sender authentication belongs to the protocol you layer on top.
 - **No replay protection for envelopes.** Track message ids at the application layer.
 - **Bundle authenticity is your identity layer's job.** The library detects a bundle altered in transit (the digest is bound into every envelope), but it can't tell you a bundle belongs to who it claims.
-- **The device clock is trusted** for manifest expiry and deprecation sunsets. Winding the clock back can stretch a deprecated suite's life. It can't revive a killed suite or lower the floor.
+- **The device clock is trusted** for manifest expiry and deprecation sunsets. Winding the clock back can stretch a deprecated suite's life. It can't revive a killed suite or lower the floor. A clock set back by more than `allowedClockSkew`, or forward past a manifest's expiry, makes every newly issued manifest fail as `manifestNotYetValid` or `manifestExpired`. That freezes the device on its current policy, and blocks future kills, until the clock is corrected; no flag reports it.
 - **Rollback protection is only as durable as `PolicyStateStore`.** The package ships an in-memory store. In an app, use the Keychain. If the state is *wiped*, the device falls back to the compiled baseline (tombstones from the baseline survive; later ones don't). If it is *unreadable*, `PolicyEngine.init` throws rather than overwrite it, and the app must decide what to do. Stored ratchets aren't signed. Anyone who can write the app's Keychain items can delete them, or inflate `highestSequence` so that every later manifest is rejected as a rollback: a freeze that blocks future kills. They can also add tombstones, which no signed manifest can undo. Tombstoning only the hybrid suite while the manifest still permits classical silently moves every new seal and record wrap to classical. Tombstoning classical, or raising the stored floor, silently drops interop with classical-only peers. Tombstoning everything leaves nothing usable. Nobody can use stored state to revive a kill or lower the floor. Three flags let an app detect tampering and decide whether to reset the store:
   - `PolicyEngine.hasUnverifiedHighWater` detects the freeze (equivalently, a `manifestRollback` whose `current` exceeds `currentManifest.sequence`).
   - `PolicyEngine.ratchetsOverrideManifest` detects stored ratchets changing which suites are permitted at all: the silent downgrade, a dropped weaker suite, or an inflated floor.
@@ -107,7 +107,7 @@ flowchart LR
 ## Using it
 
 ```swift
-.package(url: "https://github.com/rajatslakhina/crypto-agile-pq-key-exchange-kit.git", from: "1.7.0")
+.package(url: "https://github.com/rajatslakhina/crypto-agile-pq-key-exchange-kit.git", from: "1.8.0")
 ```
 
 ```swift
@@ -139,9 +139,9 @@ task.expirationHandler = { window.cancel() }
 
 ## Verification
 
-- `swift build -Xswiftc -warnings-as-errors` and `swift test -Xswiftc -warnings-as-errors` on a clean tree: **106 tests, 0 failures** (93 in `CryptoAgilityTests`, 13 in `CryptoAgilityUITests`). Run locally with Xcode 27.2 / Swift 6.4.2 on macOS 27.2.1.
+- `swift build -Xswiftc -warnings-as-errors` and `swift test -Xswiftc -warnings-as-errors` on a clean tree: **108 tests, 0 failures** (95 in `CryptoAgilityTests`, 13 in `CryptoAgilityUITests`). Run locally with Xcode 27.2 / Swift 6.4.2 on macOS 27.2.1.
 - `xcodebuild -scheme CryptoAgility-Package -destination 'generic/platform=iOS Simulator' build` succeeds, locally and in CI.
-- CI: [GitHub Actions](https://github.com/rajatslakhina/crypto-agile-pq-key-exchange-kit/actions) runs two jobs on `macos-26` for every push to `main` and every pull request: `swift build` + `swift test` with warnings as errors (the full 106 tests), and an `xcodebuild` build for the iOS Simulator. The workflow uses the runner image's default Xcode, and each run's log records which one.
+- CI: [GitHub Actions](https://github.com/rajatslakhina/crypto-agile-pq-key-exchange-kit/actions) runs two jobs on `macos-26` for every push to `main` and every pull request: `swift build` + `swift test` with warnings as errors (the full 108 tests), and an `xcodebuild` build for the iOS Simulator. The workflow uses the runner image's default Xcode, and each run's log records which one.
 
 ## License
 

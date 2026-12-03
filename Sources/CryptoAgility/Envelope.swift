@@ -206,7 +206,8 @@ public struct EnvelopeOpener: Sendable {
     /// 2. the envelope is self-consistent (`envelopeMalformed`),
     /// 3. it was sealed to this keyring's bundle (`bundleMismatch`),
     /// 4. it decrypts with the transcript recomputed from the recipient's own bundle
-    ///    digest (`decryptionFailed`). This authenticates every header field,
+    ///    digest (`decryptionFailed`). This binds every header field to the sealer;
+    ///    it doesn't authenticate who the sealer is,
     /// 5. if both sides used the same manifest, the sender picked the best mutually
     ///    available suite (`downgradeDetected`).
     public func open(
@@ -231,7 +232,8 @@ public struct EnvelopeOpener: Sendable {
         )
         let plaintext = try cipher.open(envelope.payload, with: privateKey, info: info, authenticating: associatedData)
 
-        // From here on every header field is authenticated.
+        // From here on every header field is bound to whoever sealed the envelope
+        // (integrity, not sender authentication: HPKE base mode doesn't identify the sender).
         guard envelope.senderManifestSequence == policy.manifestSequence else {
             return OpenedMessage(
                 plaintext: plaintext,

@@ -162,8 +162,14 @@ public actor RewrapMigrator {
     }
 
     /// Suites the keyring holds a key for that the policy no longer permits and that
-    /// no record (current or pending wrap) references. Their private keys can be destroyed.
+    /// no record (current or pending wrap) in *this store* references.
+    ///
+    /// Returns nothing while `policy.isStale`: a stale manifest drops deprecated
+    /// suites only temporarily, and the next fresh one may permit them again. "Safe
+    /// to destroy" is with respect to this store's records only; if the same keyring
+    /// also opens envelopes (it publishes a `KeyBundle`), check those separately.
     public func retirableSuites(policy: EffectivePolicy) async throws -> Set<SuiteID> {
+        guard !policy.isStale else { return [] }
         var candidates = protector.keyring.suites.subtracting(policy.ranking)
         for id in try await store.recordIDs() {
             guard let record = try await store.record(id) else { continue }

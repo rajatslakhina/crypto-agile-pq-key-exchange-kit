@@ -140,8 +140,10 @@ public actor PolicyEngine {
 
     public enum AcceptOutcome: Equatable, Sendable {
         /// The manifest is now current. `ignored` lists any attempted loosening the
-        /// ratchets refused; report it, because a validly signed manifest asking for
-        /// it means the signing pipeline is misbehaving or compromised.
+        /// ratchets refused. Report it: it means either the signing pipeline is
+        /// misbehaving or compromised, or this device's stored ratchet state was
+        /// tampered with (for example a planted tombstone for a suite a later honest
+        /// manifest lists; see `ratchetsOverrideManifest`).
         case applied(sequence: UInt64, ignored: Set<Loosening>)
         /// Byte-identical to the current manifest; nothing changed.
         case alreadyCurrent

@@ -80,6 +80,8 @@ final class LabScenarioTests: XCTestCase {
         async let attacks = scenario.attackRows()
         async let again = scenario.attackRows()
         let (n, a, b) = try await (negotiation, attacks, again)
+        let completed = await scenario.completedPreparations
+        XCTAssertEqual(completed, 1, "concurrent first calls share one preparation")
         XCTAssertEqual(n.count, 7)
         XCTAssertEqual(a.count, 8)
         XCTAssertEqual(a, b)
@@ -127,9 +129,10 @@ final class LabScenarioTests: XCTestCase {
         XCTAssertEqual(snapshot.total, LabConfiguration.maximumRecordCount)
     }
 
-    /// Callers never write the memo; a failed attempt removes itself before it
-    /// completes. So however failures and retries interleave, exactly one attempt
-    /// runs to completion (a second would replay manifest #2 into a rollback).
+    /// Checks that a failed attempt removes itself and that a retry completes exactly
+    /// once. The stronger no-double-run property follows by construction:
+    /// `preparationAttempt` is the only code that clears the memo, and it does so
+    /// before completing, while the memo still points at it.
     func testFailedPreparationIsRetriedOnceEvenUnderConcurrentRetries() async throws {
         let scenario = try LabScenario(configuration: LabConfiguration(recordCount: 2))
         await scenario.injectPreparationFailures(1)

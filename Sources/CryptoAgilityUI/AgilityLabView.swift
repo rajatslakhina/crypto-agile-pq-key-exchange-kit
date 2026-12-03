@@ -263,6 +263,7 @@ public struct AgilityLabView: View {
                 Text("\(lab.migration.total) notes were written under classical X25519, then manifest #3 killed it. Each background window re-seals up to \(max(0, lab.configuration.windowBudget)) note keys under X-Wing.")
                     .font(.footnote).foregroundStyle(.secondary)
             }
+            failureSection
             Section("Progress") {
                 ProgressView(value: Double(lab.migration.onHybrid), total: Double(max(1, lab.migration.total)))
                 Button {

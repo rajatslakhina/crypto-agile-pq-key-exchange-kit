@@ -294,6 +294,15 @@ final class RewrapMigratorTests: XCTestCase {
 
     // MARK: Key retirement
 
+    func testNothingIsRetirableWhileTheManifestIsStale() async throws {
+        let migrator = RewrapMigrator(store: InMemoryRecordStore(), protector: protector)
+        let fresh = try await migrator.retirableSuites(policy: afterKill)
+        XCTAssertEqual(fresh, [classical])
+        let stale = EffectivePolicy(manifestSequence: 3, floor: .hybridPostQuantum, isStale: true, ranking: [hybrid])
+        let duringStaleness = try await migrator.retirableSuites(policy: stale)
+        XCTAssertEqual(duringStaleness, [])
+    }
+
     func testSuiteBecomesRetirableOnlyOnceNoRecordReferencesIt() async throws {
         let store = InMemoryRecordStore()
         try await seed(store, count: 6)
