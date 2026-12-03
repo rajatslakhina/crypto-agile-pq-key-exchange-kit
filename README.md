@@ -130,7 +130,7 @@ task.expirationHandler = { window.cancel() }
 
 - `swift build -Xswiftc -warnings-as-errors` and `swift test -Xswiftc -warnings-as-errors` on a clean tree: **82 tests, 0 failures** (77 in `CryptoAgilityTests`, 5 in `CryptoAgilityUITests`). Run locally with Xcode 27.2 / Swift 6.4.2 on macOS 27.2.
 - `xcodebuild -scheme CryptoAgility-Package -destination 'generic/platform=iOS Simulator' build` succeeds.
-- CI: (filled in after the first CI run)
+- CI: [GitHub Actions](https://github.com/rajatslakhina/crypto-agile-pq-key-exchange-kit/actions) runs two jobs on `macos-26` (Xcode 26.6, Swift 6.3.3) for every push to `main`: `swift build` + `swift test` with warnings as errors (the full 82 tests), and an `xcodebuild` build for the iOS Simulator.
 
 ## License
 

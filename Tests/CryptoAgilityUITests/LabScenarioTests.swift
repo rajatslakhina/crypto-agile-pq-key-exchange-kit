@@ -14,11 +14,14 @@ final class LabScenarioTests: XCTestCase {
         XCTAssertEqual(rows.count, 7)
 
         XCTAssertEqual(try row(rows, "current-0").verdict, .delivered)
-        XCTAssertTrue(try row(rows, "current-0").detail.contains("classical"))
+        XCTAssertEqual(try row(rows, "current-0").suite, X25519ClassicalSuite.id)
         for id in ["current-1", "current-2"] {
             XCTAssertEqual(try row(rows, id).verdict, .delivered)
+            XCTAssertEqual(try row(rows, id).suite, XWingHybridSuite.id, id)
             XCTAssertTrue(try row(rows, id).detail.contains("X-Wing"), id)
         }
+        XCTAssertEqual(try row(rows, "legacy-1").suite, X25519ClassicalSuite.id)
+        XCTAssertNil(try row(rows, "legacy-2").suite)
         XCTAssertEqual(try row(rows, "legacy-0").verdict, .delivered)
         XCTAssertEqual(try row(rows, "legacy-1").verdict, .delivered)
         XCTAssertEqual(try row(rows, "legacy-2").verdict, .refused)

@@ -34,13 +34,16 @@ public struct LabRow: Identifiable, Sendable, Equatable {
     public let title: String
     public let detail: String
     public let verdict: Verdict
+    /// The suite a delivered message used; nil when nothing was delivered.
+    public let suite: SuiteID?
 
-    public init(id: String, section: String, title: String, detail: String, verdict: Verdict) {
+    public init(id: String, section: String, title: String, detail: String, verdict: Verdict, suite: SuiteID? = nil) {
         self.id = id
         self.section = section
         self.title = title
         self.detail = detail
         self.verdict = verdict
+        self.suite = suite
     }
 }
 
@@ -200,7 +203,7 @@ public actor LabScenario {
             let opened = try EnvelopeOpener().open(envelope, with: serverKeys, policy: server)
             var detail = "Sealed with \(Self.shortName(opened.suite)); server opened it"
             if opened.advisory != nil { detail += " (sender on an older manifest)" }
-            return LabRow(id: id, section: section, title: title, detail: detail, verdict: .delivered)
+            return LabRow(id: id, section: section, title: title, detail: detail, verdict: .delivered, suite: opened.suite)
         } catch {
             return LabRow(id: id, section: section, title: title, detail: "Server rejected: \(Self.describe(error))", verdict: .blocked)
         }
@@ -299,7 +302,7 @@ public actor LabScenario {
         }
         do {
             _ = try EnvelopeOpener().open(envelope, with: serverKeys, policy: policy)
-            return LabRow(id: id, section: section, title: title, detail: "Accepted with \(Self.name(envelope.suite))", verdict: .delivered)
+            return LabRow(id: id, section: section, title: title, detail: "Accepted with \(Self.name(envelope.suite))", verdict: .delivered, suite: envelope.suite)
         } catch {
             return LabRow(id: id, section: section, title: title, detail: Self.describe(error), verdict: .blocked)
         }

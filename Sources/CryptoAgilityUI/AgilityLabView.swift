@@ -56,6 +56,41 @@ private extension View {
         self
         #endif
     }
+
+    @ViewBuilder
+    func compactSectionSpacing() -> some View {
+        #if os(iOS)
+        listSectionSpacing(.compact)
+        #else
+        self
+        #endif
+    }
+}
+
+extension LabRow.Verdict {
+    var symbol: String {
+        switch self {
+        case .delivered: return "checkmark.circle.fill"
+        case .blocked: return "xmark.shield.fill"
+        case .refused: return "hand.raised.fill"
+        }
+    }
+
+    var color: Color {
+        switch self {
+        case .delivered: return .green
+        case .blocked: return .red
+        case .refused: return .orange
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .delivered: return "Delivered"
+        case .blocked: return "Blocked"
+        case .refused: return "Refused"
+        }
+    }
 }
 
 public enum LabTab: String, CaseIterable, Sendable {
@@ -104,7 +139,50 @@ public struct AgilityLabView: View {
                     .font(.footnote).foregroundStyle(.secondary)
             }
             if let failure = lab.failure { Section { Text(failure).foregroundStyle(.red) } }
+            Section("At a glance") { matrix }
             sections(lab.negotiation)
+        }
+        .compactSectionSpacing()
+    }
+
+    /// Apps down the side, manifests across the top.
+    private var matrix: some View {
+        Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 10) {
+            GridRow {
+                Text("")
+                ForEach(1...3, id: \.self) { Text("Manifest #\($0)").font(.caption.weight(.semibold)).foregroundStyle(.secondary) }
+            }
+            matrixRow("Current app", ids: ["current-0", "current-1", "current-2"])
+            matrixRow("Legacy app", ids: ["legacy-0", "legacy-1", "legacy-2"])
+            matrixRow("Legacy, missed #3", ids: [nil, nil, "legacy-stale"])
+        }
+        .padding(.vertical, 4)
+    }
+
+    /// One cell per manifest; a nil id leaves the cell empty.
+    private func matrixRow(_ title: String, ids: [String?]) -> some View {
+        GridRow {
+            Text(title).font(.subheadline.weight(.semibold))
+            ForEach(Array(ids.enumerated()), id: \.offset) { index, id in
+                if let id, let row = lab.negotiation.first(where: { $0.id == id }) {
+                    HStack(spacing: 4) {
+                        Image(systemName: row.verdict.symbol).foregroundStyle(row.verdict.color)
+                        Text(Self.badge(row)).font(.caption)
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("\(title), manifest \(index + 1): \(row.detail)")
+                } else {
+                    Text("–").foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private static func badge(_ row: LabRow) -> String {
+        switch row.verdict {
+        case .delivered: return row.suite == LabScenario.hybrid ? "X-Wing" : "classical"
+        case .blocked: return "rejected"
+        case .refused: return "refuses"
         }
     }
 
@@ -120,6 +198,7 @@ public struct AgilityLabView: View {
             if let failure = lab.failure { Section { Text(failure).foregroundStyle(.red) } }
             sections(lab.attacks)
         }
+        .compactSectionSpacing()
     }
 
     /// One `Section` per distinct `LabRow.section`, in first-appearance order.
@@ -172,6 +251,7 @@ public struct AgilityLabView: View {
                 .disabled(lab.isWorking || lab.migration.total == 0)
             }
         }
+        .compactSectionSpacing()
     }
 
     private static func reason(_ reason: MigrationReport.StopReason) -> String {
@@ -188,8 +268,8 @@ private struct RowView: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
-            Image(systemName: symbol)
-                .foregroundStyle(color)
+            Image(systemName: row.verdict.symbol)
+                .foregroundStyle(row.verdict.color)
                 .font(.title3)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
@@ -198,30 +278,6 @@ private struct RowView: View {
             }
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(row.title). \(label). \(row.detail)")
-    }
-
-    private var symbol: String {
-        switch row.verdict {
-        case .delivered: return "checkmark.circle.fill"
-        case .blocked: return "xmark.shield.fill"
-        case .refused: return "hand.raised.fill"
-        }
-    }
-
-    private var color: Color {
-        switch row.verdict {
-        case .delivered: return .green
-        case .blocked: return .red
-        case .refused: return .orange
-        }
-    }
-
-    private var label: String {
-        switch row.verdict {
-        case .delivered: return "Delivered"
-        case .blocked: return "Blocked"
-        case .refused: return "Refused"
-        }
+        .accessibilityLabel("\(row.title). \(row.verdict.label). \(row.detail)")
     }
 }
