@@ -4,7 +4,9 @@
 
 A Swift package for iOS 26+ that treats "which cryptography does this app use?" as server-controlled, signed, downgrade-resistant policy instead of a constant compiled into the binary. It ships a hybrid post-quantum suite (X-Wing: ML-KEM-768 + X25519, via CryptoKit) and a classical one, and shows the whole lifecycle: negotiate, deprecate, kill, re-wrap data at rest, retire the old key.
 
-> Demo app: (added after the companion repo is pushed — see below)
+**Demo app:** [crypto-agile-pq-key-exchange-demo-app](https://github.com/rajatslakhina/crypto-agile-pq-key-exchange-demo-app) consumes this package as a remote, version-pinned dependency and runs the whole lifecycle on the iOS Simulator. Below: the current app moves to X-Wing; once manifest #3 kills classical, the legacy app refuses to send, and a legacy app that missed #3 is rejected by the server.
+
+<p align="center"><img src="https://raw.githubusercontent.com/rajatslakhina/crypto-agile-pq-key-exchange-demo-app/main/Demo/Screenshots/negotiation.png" width="300" alt="Demo app negotiation screen: a matrix of apps across manifests 1 to 3"></p>
 
 ## Why this matters now
 
