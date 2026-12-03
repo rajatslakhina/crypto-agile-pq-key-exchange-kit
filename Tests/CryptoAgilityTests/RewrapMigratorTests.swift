@@ -298,11 +298,13 @@ final class RewrapMigratorTests: XCTestCase {
 
         let withoutKill = try report(try await migrator.runWindow(policy: hybridKilled, budget: 10))
         XCTAssertEqual([withoutKill.rewrapped, withoutKill.remaining], [0, 0], "not permitted is not enough to move down")
+        XCTAssertEqual(withoutKill.notPermitted, 1, "the record that stayed put is reported")
         let untouched = await store.record("r0")
         XCTAssertEqual(untouched?.wrap.suite, hybrid)
 
         let r = try report(try await migrator.runWindow(policy: hybridKilled, killed: [hybrid], budget: 10))
         XCTAssertEqual(r.rewrapped, 1)
+        XCTAssertEqual(r.notPermitted, 0)
         let record = await store.record("r0")
         XCTAssertEqual(record?.wrap.suite, classical)
         XCTAssertEqual(try protector.read(try XCTUnwrap(record)), Data("x".utf8))
@@ -337,7 +339,7 @@ final class RewrapMigratorTests: XCTestCase {
 
         let r = try report(try await RewrapMigrator(store: store, protector: protector).runWindow(policy: deprecatedPolicy, killed: killed, budget: 100))
         XCTAssertEqual(r.target, classical)
-        XCTAssertEqual([r.rewrapped, r.remaining], [0, 0])
+        XCTAssertEqual([r.rewrapped, r.remaining, r.notPermitted], [0, 0, 3])
         let after = await store.allRecords()
         XCTAssertEqual(after, before, "a deprecation is not a reason to move data down")
         for record in after { XCTAssertNoThrow(try protector.read(record)) }

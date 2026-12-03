@@ -27,6 +27,11 @@ public struct MigrationReport: Sendable, Equatable {
     /// for which records move). Includes failed records that still have to move; a
     /// failure on a record that doesn't appears only in `failures`.
     public var remaining = 0
+    /// Scanned records that don't have to move but sit on a suite the policy no longer
+    /// permits (deprecated, unlisted, stale-dropped, unknown status, or killed but not
+    /// passed as `killed`). They stay readable; a non-zero value after a full scan is
+    /// how a caller sees data that stayed put instead of moving down.
+    public var notPermitted = 0
     /// Records this window never looked at (non-zero only when cancelled).
     public var unscanned = 0
     public var stopReason: StopReason = .completed
@@ -76,7 +81,9 @@ public actor RewrapMigrator {
     /// Runs one window.
     /// - Parameter killed: Suites killed on this device (the engine's `tombstones`).
     ///   Only these are moved *down* to a weaker target; with the default `[]` the
-    ///   migrator never downgrades a record.
+    ///   migrator never downgrades a record (see `MigrationReport.notPermitted`).
+    ///   Stored tombstones aren't signed, so don't pass them while the engine's
+    ///   `ratchetsOverrideManifest` is true.
     /// - Parameter budget: Maximum units of work: one re-wrap attempt, one pending
     ///   recovery, or one discard of a stale pending wrap each. A re-wrap is two
     ///   writes (stage, then commit) and the others are one, so a window makes at
@@ -99,6 +106,14 @@ public actor RewrapMigrator {
         let stillToMove: (SuiteID) -> Bool = { current in
             current != target && self.needsMove(current, to: target, killed: killed)
         }
+        // Counts a record this window leaves where it is.
+        let tally: (SuiteID) -> Void = { current in
+            if stillToMove(current) {
+                report.remaining += 1
+            } else if !policy.permits(current) {
+                report.notPermitted += 1
+            }
+        }
         let ids = try await store.recordIDs()
         for (index, id) in ids.enumerated() {
             if Task.isCancelled {
@@ -118,7 +133,7 @@ public actor RewrapMigrator {
                         // Leave the pending wrap for a later window; don't spend
                         // verification work this window can't commit.
                         report.stopReason = .budgetExhausted
-                        if stillToMove(record.wrap.suite) { report.remaining += 1 }
+                        tally(record.wrap.suite)
                         continue
                     }
                     if pendingIsValid(pending, for: record) {
@@ -127,7 +142,7 @@ public actor RewrapMigrator {
                             report.recoveredPending += 1
                         } catch {
                             report.failures[id] = .storeFailed(recordID: id)
-                            if stillToMove(record.wrap.suite) { report.remaining += 1 }
+                            tally(record.wrap.suite)
                         }
                         work += 1
                         continue
@@ -135,7 +150,7 @@ public actor RewrapMigrator {
                 }
                 guard work < budget else {
                     report.stopReason = .budgetExhausted
-                    if stillToMove(record.wrap.suite) { report.remaining += 1 }
+                    tally(record.wrap.suite)
                     continue
                 }
                 work += 1
@@ -143,14 +158,17 @@ public actor RewrapMigrator {
                     try await store.discardPendingWrap(for: id)
                 } catch {
                     report.failures[id] = .storeFailed(recordID: id)
-                    if stillToMove(record.wrap.suite) { report.remaining += 1 }
+                    tally(record.wrap.suite)
                     continue
                 }
                 report.discardedPending += 1
                 record.pendingWrap = nil
             }
 
-            guard stillToMove(record.wrap.suite) else { continue }
+            guard stillToMove(record.wrap.suite) else {
+                tally(record.wrap.suite)
+                continue
+            }
             guard work < budget else {
                 report.stopReason = .budgetExhausted
                 report.remaining += 1
@@ -196,7 +214,8 @@ public actor RewrapMigrator {
     /// reported: a later manifest may permit it again. With the default `killed: []`
     /// only suites below the floor are reported. "Safe to destroy" covers this
     /// store's records only; if the same keyring also opens envelopes (it publishes a
-    /// `KeyBundle`), check those separately.
+    /// `KeyBundle`), check those separately. Stored tombstones aren't signed: don't pass
+    /// `killed` or destroy keys while the engine's `ratchetsOverrideManifest` is true.
     public func retirableSuites(policy: EffectivePolicy, killed: Set<SuiteID> = []) async throws -> Set<SuiteID> {
         var candidates = protector.keyring.suites.filter { id in
             guard !policy.permits(id) else { return false }
