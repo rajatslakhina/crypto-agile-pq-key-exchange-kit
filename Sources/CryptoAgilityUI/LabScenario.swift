@@ -412,7 +412,9 @@ public actor LabScenario {
 
     private func performSeeding() async throws {
         try await preparePolicies()
-        guard let classicalEra = currentPolicies.first else { return }
+        // Records are written under manifest #1 as the *server* evaluates it (classical
+        // only), so seeding works whatever floor this build compiles in.
+        guard let classicalEra = serverPolicies.first else { return }
         seedingPasses += 1
         for index in 0..<min(max(0, configuration.recordCount), LabConfiguration.maximumRecordCount) {
             let digits = String(index)

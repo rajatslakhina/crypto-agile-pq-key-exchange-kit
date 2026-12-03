@@ -244,6 +244,8 @@ final class PolicyEngineTests: XCTestCase {
         XCTAssertEqual(ranking, [hybrid])
         let unverifiedBefore = await relaunched.hasUnverifiedHighWater
         XCTAssertTrue(unverifiedBefore, "the high-water mark 5 comes from state, not from the verified baseline #2")
+        let overrideBefore = await relaunched.ratchetsOverrideManifest
+        XCTAssertTrue(overrideBefore, "baseline #2 lists classical as active; the genuine stored tombstone kills it, so the flags fire without any tampering")
         await assertThrowsAsync(.manifestRollback(current: 5, offered: 4)) { try await relaunched.accept(next.sign(manifest(4, [(hybrid, .active)]))) }
         let outcome = try await relaunched.accept(next.sign(manifest(6, floor: .hybridPostQuantum, [(hybrid, .active)])))
         XCTAssertEqual(outcome, .applied(sequence: 6, ignored: []))

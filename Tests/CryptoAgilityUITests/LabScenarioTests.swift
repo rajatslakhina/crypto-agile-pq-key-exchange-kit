@@ -69,9 +69,16 @@ final class LabScenarioTests: XCTestCase {
     }
 
     func testCompiledHybridFloorMakesTheCurrentAppRefuseClassicalOnlyManifests() async throws {
-        let rows = try await LabScenario(configuration: LabConfiguration(compiledFloor: .hybridPostQuantum)).negotiationRows()
+        let scenario = try LabScenario(configuration: LabConfiguration(compiledFloor: .hybridPostQuantum, recordCount: 5, windowBudget: 5))
+        let rows = try await scenario.negotiationRows()
         XCTAssertEqual(try row(rows, "current-0").verdict, .refused)
         XCTAssertEqual(try row(rows, "current-1").verdict, .delivered)
+        // The data-at-rest demo must still work with a hybrid compiled floor.
+        let snapshot = try await scenario.migrationSnapshot()
+        XCTAssertEqual(snapshot.total, 5)
+        XCTAssertEqual(snapshot.onClassical, 5)
+        let report = try await scenario.runWindow()
+        XCTAssertEqual(report?.rewrapped, 5)
     }
 
     func testConcurrentFirstCallsShareOnePreparationAndAttacksAreComputedOnce() async throws {

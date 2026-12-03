@@ -230,8 +230,9 @@ public actor PolicyEngine {
     /// below `highestSequence` is rejected as `manifestRollback(current:
     /// highestSequence, ...)`. If the stored state was tampered with (an inflated
     /// sequence), this is how the app detects the resulting freeze: compare the
-    /// error's `current` with `currentManifest.sequence`, or check this flag, and
-    /// decide whether to reset the store.
+    /// error's `current` with `currentManifest.sequence`, or check this flag.
+    /// Because it is also true on the legitimate anchor-retirement path, it is a
+    /// signal to investigate, never a reason to reset the store automatically.
     public var hasUnverifiedHighWater: Bool { state.highestSequence > current.sequence }
 
     /// True when nothing is usable (`effectivePolicy().ranking` is empty) only
@@ -242,6 +243,9 @@ public actor PolicyEngine {
     /// refuses; ship a new suite id instead) or the stored state was tampered with.
     /// A server that legitimately kills everything this build can run does *not*
     /// set this flag: that case is `ranking.isEmpty` with the manifest agreeing.
+    /// It can also be true legitimately when the current manifest is an older
+    /// compiled baseline (for example after anchor retirement), so treat it as a
+    /// signal to investigate, not as proof of tampering.
     public var hasUnusablePolicy: Bool {
         let (actual, withoutRatchets) = rankingsWithAndWithoutRatchets()
         return actual.ranking.isEmpty && !withoutRatchets.ranking.isEmpty
@@ -251,12 +255,18 @@ public actor PolicyEngine {
     /// the current manifest and compiled floor on their own would give a different
     /// ranking than the one the device actually uses. Both evaluations use the same
     /// manifest, clock and registry, so any difference comes from stored tombstones
-    /// or the stored floor. It covers every tombstone or floor change: on the strongest
-    /// suite (a silent downgrade of new seals), on a weaker one (silently dropping
-    /// interop), or on all of them (`hasUnusablePolicy`). Legitimate causes are a
-    /// manifest that tries to revive a suite this device saw killed, or one that
-    /// lowers the floor below what this device has seen. Otherwise it means the
-    /// stored state was tampered with.
+    /// or the stored floor. It covers every tombstone or floor change that alters the
+    /// current ranking: on the strongest suite (a silent downgrade of new seals), on a
+    /// weaker one (silently dropping interop), or on all of them (`hasUnusablePolicy`).
+    /// A change aimed at a suite the current manifest doesn't list shows up once a
+    /// manifest lists it.
+    ///
+    /// Legitimate causes: a manifest that tries to revive a suite this device saw
+    /// killed or to lower the floor below what it has seen, and a current manifest
+    /// that is an older compiled baseline than the stored ratchets (for example after
+    /// a build retires the anchor that signed the last manifest). Otherwise the stored
+    /// state was tampered with. Never reset the store automatically on this flag:
+    /// that would also discard genuine ratchets and could revive killed suites.
     public var ratchetsOverrideManifest: Bool {
         let (actual, withoutRatchets) = rankingsWithAndWithoutRatchets()
         return actual.ranking != withoutRatchets.ranking

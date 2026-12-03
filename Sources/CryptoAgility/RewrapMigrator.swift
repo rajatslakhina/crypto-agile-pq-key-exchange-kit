@@ -44,8 +44,9 @@ public struct MigrationReport: Sendable, Equatable {
 /// commits (or discards). Content ciphertext is never rewritten; ``RecordStore`` has
 /// no method that could.
 ///
-/// Only one window runs at a time. A second call while one is in flight returns
-/// ``WindowResult/alreadyRunning`` instead of interleaving with it across `await`s.
+/// Only one window runs at a time *per instance*. A second call while one is in
+/// flight returns ``WindowResult/alreadyRunning`` instead of interleaving with it
+/// across `await`s, so create one long-lived migrator per store and share it.
 public actor RewrapMigrator {
     public enum WindowResult: Sendable, Equatable {
         case ran(MigrationReport)

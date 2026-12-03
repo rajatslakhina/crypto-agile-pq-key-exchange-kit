@@ -46,7 +46,7 @@ flowchart LR
 | **Kills are permanent.** A validly signed manifest that revives a killed suite is applied for everything else; the revival is ignored and reported. | `testKillIsPermanentEvenAgainstAValidlySignedRevival` |
 | **The floor only rises**, and the compiled-in floor beats any manifest. | `testFloorOnlyRises`, `testCompiledFloorOverridesAPermissiveManifest` |
 | A manifest that lists the same suite twice is rejected as malformed, so the ranking and the ratchets can never read the same signed bytes differently. | `testManifestListingASuiteTwiceIsRejectedAsMalformed` |
-| A stale (expired) manifest only tightens policy: deprecated suites stop working, active ones keep working, so an offline app never bricks. | `testStaleManifestDropsDeprecatedSuitesButKeepsActiveOnes`, `testExpiredBaselineIsTrustedButEvaluatesAsStale` |
+| A stale (expired) manifest only tightens policy: deprecated suites stop working and active ones keep working, so an offline app keeps working as long as the manifest lists at least one active suite it can run. | `testStaleManifestDropsDeprecatedSuitesButKeepsActiveOnes`, `testExpiredBaselineIsTrustedButEvaluatesAsStale` |
 | Concurrent `accept` calls can't persist an older manifest over a newer one. | `testConcurrentAcceptsNeverPersistAnOlderManifestOverANewerOne` |
 | A man-in-the-middle who strips the hybrid key from the recipient's bundle is detected, even if they also forge the digest field. | `testStrippingTheHybridKeyFromTheBundleInTransitIsDetected`, `testStrippingAndForgingTheDigestFieldStillFailsBecauseTheDigestIsInTheKeySchedule` |
 | Editing the sender's supported list, manifest sequence or suite label in transit makes decryption fail. | `testEditingTheSendersSupportedListInTransitFailsDecryption`, `testEditingTheManifestSequenceInTransitFailsDecryption`, `testRelabellingTheSuiteFailsDecryption` |
@@ -71,7 +71,7 @@ flowchart LR
 
 **Two one-way ratchets: kills are permanent, the floor only rises.** Once a device has seen a suite killed or the floor raised, no later manifest can undo it, even one signed with the real keys. The cost is real: reversing a kill means minting a new suite id or shipping a binary. I accepted that because by the time you kill a suite, devices have re-wrapped data and may have destroyed keys. And because it caps the damage a stolen signing key can do on devices that have already seen the kill: that key can no longer bring the suite back.
 
-**A stale manifest tightens policy and never bricks the app.** Expiry exists to defeat freeze attacks (holding a device on an old manifest). Blocking all crypto on expiry would turn a network outage into a hard failure, so instead deprecated suites stop working and active suites carry on.
+**A stale manifest tightens policy instead of blocking everything.** Expiry exists to defeat freeze attacks (holding a device on an old manifest). Blocking all crypto on expiry would turn a network outage into a hard failure, so instead deprecated suites stop working and active suites carry on. An app keeps working offline as long as its manifest lists at least one active suite it can run; one whose usable suites are all deprecated stops at expiry.
 
 **Bind the negotiation into the HPKE key schedule.** The suite, the sender's manifest sequence, the sender's supported list and the recipient's bundle digest all go into HPKE's `info`. If an attacker changes any of them, decryption fails; no separate MAC or signature over the offer is needed. On top of that, when both sides evaluated the same manifest, the recipient recomputes which suite the sender *should* have picked, given the supported list the sender declared, and rejects anything weaker. I rejected running that check across different manifests: a sender on an older manifest can legitimately rank suites differently. In that case the message is accepted only if the recipient's own policy permits the suite, and it comes back with an advisory.
 
@@ -83,7 +83,7 @@ flowchart LR
 
 **A synchronous policy store.** `PolicyEngine` never suspends while making a decision, so the actor serialises every `accept`. With an async store, two accepts could interleave across `await` and persist an older manifest over a newer one. Keychain calls are synchronous anyway.
 
-**Single-flight migration.** A second `runWindow` while one is running returns `.alreadyRunning` instead of queueing, so `BGProcessingTask` launches that overlap can't double-process records.
+**Single-flight migration.** A second `runWindow` while one is running returns `.alreadyRunning` instead of queueing, so `BGProcessingTask` launches that overlap can't double-process records. The guard is per `RewrapMigrator` instance, so the app creates one long-lived migrator per store and shares it.
 
 ## Limits (read these before using it)
 
@@ -99,6 +99,8 @@ flowchart LR
   - `PolicyEngine.ratchetsOverrideManifest` detects stored ratchets changing which suites are permitted at all: the silent downgrade, a dropped weaker suite, or an inflated floor.
   - `PolicyEngine.hasUnusablePolicy` detects "nothing usable, although the current manifest permits something".
   
+  **The flags are signals, not verdicts.** All three can also be true legitimately: after a build retires the anchor that signed the last manifest (the compiled baseline is then older than the stored ratchets), or when a signed manifest tries to revive a kill or lower the floor. Resetting the store would discard genuine ratchets too and could revive killed suites. So never reset automatically: fetch the latest manifest first, and reset only after out-of-band confirmation.
+
   Two kinds of tampering can't be detected. Deleting stored state falls back to the compiled baseline. Replacing it with an older but genuinely signed state (with that state's own ratchets) rolls the device back to that manifest until its next fetch.
 - **A stolen signing key can still do damage.** It can kill suites (denial of service) and re-rank suites that are still permitted. It can't revive a kill or lower the floor on a device that has already seen them.
 - **Keys aren't persisted or zeroised.** `SuitePrivateKey` is plain `Data` in memory. Store it in the Keychain, ideally wrapped by a Secure Enclave key.
@@ -107,7 +109,7 @@ flowchart LR
 ## Using it
 
 ```swift
-.package(url: "https://github.com/rajatslakhina/crypto-agile-pq-key-exchange-kit.git", from: "1.8.0")
+.package(url: "https://github.com/rajatslakhina/crypto-agile-pq-key-exchange-kit.git", from: "1.9.0")
 ```
 
 ```swift
@@ -130,8 +132,9 @@ let envelope = try EnvelopeSealer().seal(message, to: recipientBundle, policy: p
 // Receiving:
 let opened = try EnvelopeOpener().open(envelope, with: myKeyring, policy: policy)
 
-// Data at rest, inside your BGProcessingTask launch handler (`task` is the BGProcessingTask):
+// Data at rest: create ONE migrator for the app's lifetime (its single-flight guard is per instance)…
 let migrator = RewrapMigrator(store: myRecordStore, protector: RecordProtector(keyring: deviceKeyring))
+// …and in your BGProcessingTask launch handler (`task` is the BGProcessingTask):
 let window = Task { try await migrator.runWindow(policy: policy, budget: 200) }
 task.expirationHandler = { window.cancel() }
 // ...await `window.value`, then call task.setTaskCompleted(success:).
