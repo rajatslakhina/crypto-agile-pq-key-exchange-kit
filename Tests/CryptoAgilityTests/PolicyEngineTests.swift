@@ -301,24 +301,45 @@ final class PolicyEngineTests: XCTestCase {
         XCTAssertFalse(notFlagged)
     }
 
-    /// Forward compatibility: a status or class a future server introduces must not
-    /// freeze old clients. The manifest is accepted; the unknown-status suite is
-    /// unusable but not tombstoned, and an unknown floor class reads as the strictest
-    /// class this build knows.
-    func testUnknownStatusAndClassFromAFutureServerAreAcceptedConservatively() async throws {
+    /// Forward compatibility, status half: a status a future server introduces must
+    /// not freeze old clients. The floor stays classical, so only the unknown status
+    /// can be what removes classical from the ranking; it must not tombstone it.
+    func testUnknownStatusFromAFutureServerMakesTheSuiteUnusableButNotKilled() async throws {
         let e = try engine(baseline: manifest(1, [(hybrid, .active), (classical, .active)]))
         let json = """
         {"entries":[{"status":{"active":{}},"suite":"\(hybrid.rawValue)"},{"status":{"paused":{"until":"2027-01-01T00:00:00Z"}},"suite":"\(classical.rawValue)"}],
-         "expiresAt":"2027-01-16T08:00:00Z","issuedAt":"2027-01-15T07:59:00Z","minimumClass":"pq-only","sequence":2}
+         "expiresAt":"2027-01-16T08:00:00Z","issuedAt":"2027-01-15T07:59:00Z","minimumClass":"classical","sequence":2}
         """
         let outcome = try await e.accept(signer.sign(payload: Data(json.utf8)))
         XCTAssertEqual(outcome, .applied(sequence: 2, ignored: []))
+        let floor = await e.effectiveFloor
+        XCTAssertEqual(floor, .classical, "the floor must not be what removes classical in this test")
         let ranking = await e.effectivePolicy().ranking
         XCTAssertEqual(ranking, [hybrid])
         let tombstones = await e.tombstones
         XCTAssertEqual(tombstones, [], "an unknown status is not a kill")
+    }
+
+    /// Forward compatibility, class half: with only known statuses, an unknown
+    /// `minimumClass` reads as the strictest known class, and because the floor is a
+    /// ratchet that survives a relaunch (documented as permanent in the README).
+    func testUnknownClassFromAFutureServerRaisesTheFloorToTheStrictestKnownClass() async throws {
+        let store = InMemoryPolicyStateStore()
+        let e = try engine(baseline: manifest(1, [(hybrid, .active), (classical, .active)]), store: store)
+        let json = """
+        {"entries":[{"status":{"active":{}},"suite":"\(hybrid.rawValue)"},{"status":{"active":{}},"suite":"\(classical.rawValue)"}],
+         "expiresAt":"2027-01-16T08:00:00Z","issuedAt":"2027-01-15T07:59:00Z","minimumClass":"pq-only","sequence":2}
+        """
+        let outcome = try await e.accept(signer.sign(payload: Data(json.utf8)))
+        XCTAssertEqual(outcome, .applied(sequence: 2, ignored: []))
         let floor = await e.effectiveFloor
         XCTAssertEqual(floor, .hybridPostQuantum)
+        let ranking = await e.effectivePolicy().ranking
+        XCTAssertEqual(ranking, [hybrid])
+
+        let relaunched = try engine(baseline: manifest(1, [(hybrid, .active), (classical, .active)]), store: store)
+        let floorAfterRelaunch = await relaunched.effectiveFloor
+        XCTAssertEqual(floorAfterRelaunch, .hybridPostQuantum, "the raised floor is a ratchet")
     }
 
     func testStatusWireFormatMatchesEarlierReleasesExactly() throws {

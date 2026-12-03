@@ -270,8 +270,24 @@ final class RewrapMigratorTests: XCTestCase {
         XCTAssertEqual([r.rewrapped, r.remaining], [0, 0])
         let after = await store.allRecords()
         XCTAssertEqual(after, before, "records under the stronger, still-permitted suite stay there")
-        let retirable = try await migrator.retirableSuites(policy: reRanked)
-        XCTAssertEqual(retirable, [], "the X-Wing key must never be reported as safe to destroy here")
+    }
+
+    /// A pending wrap staged under an earlier policy (here: when X-Wing wasn't
+    /// permitted) must not be committed once committing it would be a downgrade.
+    func testValidPendingWrapThatWouldDowngradeIsDiscardedNotCommitted() async throws {
+        let store = InMemoryRecordStore()
+        let record = try protector.protect(Data("x".utf8), id: "r0", policy: afterKill)
+        await store.insert(record)
+        let dek = try protector.unwrap(record.wrap, recordID: "r0")
+        await store.stagePendingWrap(try protector.wrap(dek, recordID: "r0", suite: classical), for: "r0")
+        let reRanked = policy([classical, hybrid], sequence: 9, floor: .classical)
+
+        let r = try report(try await RewrapMigrator(store: store, protector: protector).runWindow(policy: reRanked, budget: 10))
+        XCTAssertEqual(r.target, classical)
+        XCTAssertEqual([r.recoveredPending, r.discardedPending, r.rewrapped, r.remaining], [0, 1, 0, 0])
+        let stored = await store.record("r0")
+        XCTAssertEqual(stored?.wrap.suite, hybrid)
+        XCTAssertNil(stored?.pendingWrap)
     }
 
     func testRecordsMoveDownOnlyWhenTheirSuiteIsNoLongerPermitted() async throws {

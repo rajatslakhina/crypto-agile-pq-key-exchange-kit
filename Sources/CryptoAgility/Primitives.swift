@@ -55,6 +55,11 @@ public enum SecurityClass: String, Codable, Sendable, CaseIterable, Comparable {
     /// class this build knows. The manifest is accepted rather than rejected, so its
     /// kills still apply; the floor can't be satisfied more strictly than that by a
     /// binary that doesn't know the newer class.
+    ///
+    /// Because the stored floor is a ratchet, this is **permanent** on that device,
+    /// even after it updates to a build that knows the class: the stored value is
+    /// `hybrid-pq`. A server must only introduce classes stronger than `hybrid-pq`,
+    /// and must never send an unknown class to clients it still needs on classical.
     public init(from decoder: any Decoder) throws {
         let raw = try decoder.singleValueContainer().decode(String.self)
         self = SecurityClass(rawValue: raw) ?? .hybridPostQuantum

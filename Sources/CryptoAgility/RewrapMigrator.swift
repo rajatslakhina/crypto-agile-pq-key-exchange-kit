@@ -101,7 +101,10 @@ public actor RewrapMigrator {
             guard var record = try await store.record(id) else { continue }
 
             if let pending = record.pendingWrap {
-                if pending.suite == target {
+                // A pending wrap is committed only if committing it is a move this
+                // window would make anyway; one staged under an earlier policy that
+                // would now be a downgrade falls through to the discard path.
+                if pending.suite == target && stillToMove(record.wrap.suite) {
                     guard work < budget else {
                         // Leave the pending wrap for a later window; don't spend
                         // verification work this window can't commit.
@@ -177,7 +180,9 @@ public actor RewrapMigrator {
     /// pending wrap) in *this store* references them.
     ///
     /// Permanently unusable means killed (pass the engine's `tombstones` as `killed`)
-    /// or below `policy.floor`, which only ever rises. A suite that is merely
+    /// or below `policy.floor`. The manifest part of that floor only rises on this
+    /// device; the compiled part is this build's choice, so don't lower it in a later
+    /// build once keys below it have been destroyed. A suite that is merely
     /// deprecated, unlisted, or dropped because the manifest is stale is *not*
     /// reported: a later manifest may permit it again. With the default `killed: []`
     /// only suites below the floor are reported. "Safe to destroy" covers this
