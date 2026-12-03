@@ -58,10 +58,10 @@ public struct RecordProtector: Sendable {
         do {
             box = try AES.GCM.seal(plaintext, using: dek, authenticating: Data(id.utf8))
         } catch {
-            throw CryptoAgilityError.encryptionFailed("content.aes256gcm")
+            throw CryptoAgilityError.encryptionFailed(.recordContent)
         }
         // `combined` is nil only for non-default nonce sizes; `seal` uses the default.
-        guard let sealedContent = box.combined else { throw CryptoAgilityError.encryptionFailed("content.aes256gcm") }
+        guard let sealedContent = box.combined else { throw CryptoAgilityError.encryptionFailed(.recordContent) }
         return ProtectedRecord(id: id, wrap: try wrap(dek, recordID: id, suite: suite), sealedContent: sealedContent)
     }
 
@@ -71,7 +71,7 @@ public struct RecordProtector: Sendable {
             let box = try AES.GCM.SealedBox(combined: record.sealedContent)
             return try AES.GCM.open(box, using: dek, authenticating: Data(record.id.utf8))
         } catch {
-            throw CryptoAgilityError.decryptionFailed("content.aes256gcm")
+            throw CryptoAgilityError.decryptionFailed(.recordContent)
         }
     }
 

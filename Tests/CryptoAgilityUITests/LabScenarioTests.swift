@@ -1,5 +1,5 @@
 import CryptoAgility
-import CryptoAgilityUI
+@testable import CryptoAgilityUI
 import XCTest
 
 /// The demo's screens are driven entirely by `LabScenario`; these tests pin what each
@@ -94,7 +94,8 @@ final class LabScenarioTests: XCTestCase {
         async let snapshot = scenario.migrationSnapshot()
         let (window, _) = try await (report, snapshot)
         let after = try await scenario.migrationSnapshot()
-        // A second seeding pass would have re-inserted classical records after the window ran.
+        let passes = await scenario.seedingPasses
+        XCTAssertEqual(passes, 1, "concurrent first calls must share one seeding pass")
         XCTAssertEqual(window?.rewrapped, 6)
         XCTAssertEqual(after.onHybrid, 6)
         XCTAssertEqual(after.total, 6)
@@ -116,6 +117,14 @@ final class LabScenarioTests: XCTestCase {
     func testRecordCountIsCappedSoTheLabCannotGrowWithoutBound() {
         XCTAssertEqual(LabConfiguration(recordCount: 10_000_000).recordCount, LabConfiguration.maximumRecordCount)
         XCTAssertEqual(LabConfiguration.maximumRecordCount, 10_000)
+    }
+
+    /// `recordCount` is a `var`, so the cap must also hold where records are seeded.
+    func testRecordCountSetPastTheCapAfterInitialisationIsCappedWhereRecordsAreSeeded() async throws {
+        var configuration = LabConfiguration(recordCount: 1, windowBudget: 0)
+        configuration.recordCount = LabConfiguration.maximumRecordCount + 1
+        let snapshot = try await LabScenario(configuration: configuration).migrationSnapshot()
+        XCTAssertEqual(snapshot.total, LabConfiguration.maximumRecordCount)
     }
 
     func testConfigurationClampsNegativeCountsToZero() {

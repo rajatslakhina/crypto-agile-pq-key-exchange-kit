@@ -22,7 +22,9 @@ public struct MigrationReport: Sendable, Equatable {
     public var discardedPending = 0
     /// Records whose re-wrap failed this window. They keep their old wrap and stay readable.
     public var failures: [String: CryptoAgilityError] = [:]
-    /// Scanned records that are still not on `target` (includes `failures`).
+    /// Scanned records that are still not on `target`. Includes failed records that
+    /// aren't on `target` yet; a failure on a record already on `target` appears only
+    /// in `failures`.
     public var remaining = 0
     /// Records this window never looked at (non-zero only when cancelled).
     public var unscanned = 0

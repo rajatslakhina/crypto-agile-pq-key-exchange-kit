@@ -228,6 +228,24 @@ public actor PolicyEngine {
     /// error's `current` with `currentManifest.sequence`, or check this flag, and
     /// decide whether to reset the store.
     public var hasUnverifiedHighWater: Bool { state.highestSequence > current.sequence }
+
+    /// True when nothing is usable (`effectivePolicy().ranking` is empty) only
+    /// because of this device's ratchets: on its own, the current manifest would
+    /// still permit a suite this build registers, but stored tombstones or the
+    /// stored floor block it. No signed manifest can undo that state. It means
+    /// either the server is trying to revive suites it killed earlier (the ratchet
+    /// refuses; ship a new suite id instead) or the stored state was tampered with.
+    /// A server that legitimately kills everything this build can run does *not*
+    /// set this flag: that case is `ranking.isEmpty` with the manifest agreeing.
+    public var hasUnusablePolicy: Bool {
+        let now = clock()
+        let actual = EffectivePolicy.evaluate(manifest: current, floor: effectiveFloor, tombstones: state.tombstones, registry: registry, now: now)
+        guard actual.ranking.isEmpty else { return false }
+        let withoutRatchets = EffectivePolicy.evaluate(
+            manifest: current, floor: max(compiledFloor, current.minimumClass), tombstones: Self.kills(in: current), registry: registry, now: now
+        )
+        return !withoutRatchets.ranking.isEmpty
+    }
     public var effectiveFloor: SecurityClass { max(compiledFloor, state.floor) }
 
     public func effectivePolicy() -> EffectivePolicy {

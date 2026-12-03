@@ -51,6 +51,15 @@ final class RewrapMigratorTests: XCTestCase {
         XCTAssertThrows(.decryptionFailed(hybrid), try protector.read(swapped))
     }
 
+    func testTamperedContentReportsTheReservedContentIDRatherThanASuite() throws {
+        let record = try protector.protect(Data("hello".utf8), id: "a", policy: afterKill)
+        var bytes = record.sealedContent
+        bytes[bytes.startIndex] ^= 0xFF
+        let tampered = ProtectedRecord(id: record.id, wrap: record.wrap, sealedContent: bytes)
+        XCTAssertThrows(.decryptionFailed(.recordContent), try protector.read(tampered))
+        XCTAssertNil(SuiteRegistry.standard.suite(.recordContent), "reserved ids are never registered")
+    }
+
     func testProtectRefusesWhenThePolicyPermitsNothing() {
         XCTAssertThrows(.noWritableSuite, try protector.protect(Data(), id: "a", policy: policy([])))
     }

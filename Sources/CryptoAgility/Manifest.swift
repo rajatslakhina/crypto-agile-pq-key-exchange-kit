@@ -106,7 +106,7 @@ public struct ManifestSigner: Sendable {
         do {
             postQuantum = try MLDSA65.PrivateKey()
         } catch {
-            throw CryptoAgilityError.invalidKeyMaterial("signing.mldsa65")
+            throw CryptoAgilityError.invalidKeyMaterial(.manifestSigningKey)
         }
     }
 
@@ -158,13 +158,21 @@ public enum ManifestCodec {
         }
     }
 
+    /// Parses a verified payload. A manifest that lists the same suite twice is
+    /// rejected as malformed: the ranking and the ratchets must never disagree about
+    /// what one set of signed bytes means.
     static func decode(_ payload: Data) throws -> SuiteManifest {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
+        let manifest: SuiteManifest
         do {
-            return try decoder.decode(SuiteManifest.self, from: payload)
+            manifest = try decoder.decode(SuiteManifest.self, from: payload)
         } catch {
             throw CryptoAgilityError.manifestMalformed
         }
+        guard Set(manifest.entries.map(\.suite)).count == manifest.entries.count else {
+            throw CryptoAgilityError.manifestMalformed
+        }
+        return manifest
     }
 }

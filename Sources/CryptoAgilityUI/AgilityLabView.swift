@@ -31,8 +31,10 @@ public final class AgilityLab {
             attacks = try await scenario.attackRows()
             migration = try await scenario.migrationSnapshot()
             isPrepared = true
+            failure = nil
         } catch {
             failure = LabScenario.describe(error)
+            scenario = nil  // allow `prepare()` to be retried
         }
     }
 

@@ -242,9 +242,42 @@ final class PolicyEngineTests: XCTestCase {
         XCTAssertEqual(floor, .hybridPostQuantum)
         let ranking = await relaunched.effectivePolicy().ranking
         XCTAssertEqual(ranking, [hybrid])
+        let unverifiedBefore = await relaunched.hasUnverifiedHighWater
+        XCTAssertTrue(unverifiedBefore, "the high-water mark 5 comes from state, not from the verified baseline #2")
         await assertThrowsAsync(.manifestRollback(current: 5, offered: 4)) { try await relaunched.accept(next.sign(manifest(4, [(hybrid, .active)]))) }
         let outcome = try await relaunched.accept(next.sign(manifest(6, floor: .hybridPostQuantum, [(hybrid, .active)])))
         XCTAssertEqual(outcome, .applied(sequence: 6, ignored: []))
+        let unverifiedAfter = await relaunched.hasUnverifiedHighWater
+        XCTAssertFalse(unverifiedAfter)
+    }
+
+    func testTamperedTombstonesThatBlockEverythingAreFlaggedButALegitimateKillAllIsNot() async throws {
+        let tampered = PolicyState(manifest: try signer.sign(manifest(1, [(hybrid, .active), (classical, .active)])), tombstones: [hybrid, classical], floor: .classical, highestSequence: 1)
+        let e = try engine(baseline: manifest(1, [(hybrid, .active), (classical, .active)]), store: InMemoryPolicyStateStore(tampered))
+        let ranking = await e.effectivePolicy().ranking
+        XCTAssertEqual(ranking, [])
+        let flagged = await e.hasUnusablePolicy
+        XCTAssertTrue(flagged)
+
+        let killAll = try engine(baseline: manifest(1, [(hybrid, .killed), (classical, .killed)]))
+        let killAllRanking = await killAll.effectivePolicy().ranking
+        XCTAssertEqual(killAllRanking, [])
+        let killAllFlagged = await killAll.hasUnusablePolicy
+        XCTAssertFalse(killAllFlagged, "the manifest itself permits nothing, so the ratchets aren't the cause")
+
+        let healthy = try engine(baseline: manifest(1, [(hybrid, .active)]))
+        let healthyFlagged = await healthy.hasUnusablePolicy
+        XCTAssertFalse(healthyFlagged)
+    }
+
+    /// The ranking and the ratchets must agree on what signed bytes mean, so a manifest
+    /// listing one suite twice is refused outright, in either order.
+    func testManifestListingASuiteTwiceIsRejectedAsMalformed() async throws {
+        let e = try engine()
+        await assertThrowsAsync(.manifestMalformed) { try await e.accept(self.signer.sign(manifest(2, [(classical, .active), (classical, .killed)]))) }
+        await assertThrowsAsync(.manifestMalformed) { try await e.accept(self.signer.sign(manifest(2, [(classical, .killed), (classical, .active)]))) }
+        let tombstones = await e.tombstones
+        XCTAssertEqual(tombstones, [])
     }
 
     /// Stored ratchets aren't signed. An inflated high-water mark can't loosen

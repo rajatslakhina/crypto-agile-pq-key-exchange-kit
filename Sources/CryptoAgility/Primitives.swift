@@ -17,6 +17,14 @@ public struct SuiteID: RawRepresentable, Hashable, Comparable, Sendable, Codable
     public var description: String { rawValue }
 
     public static func < (lhs: SuiteID, rhs: SuiteID) -> Bool { lhs.rawValue < rhs.rawValue }
+
+    /// Not a cipher suite: names the AES-256-GCM layer that encrypts record content,
+    /// in `encryptionFailed` / `decryptionFailed` errors from ``RecordProtector``.
+    /// Never registered, so it can never be negotiated.
+    public static let recordContent: SuiteID = "reserved.record-content.aes256gcm"
+    /// Not a cipher suite: names the ML-DSA-65 manifest-signing key, in
+    /// `invalidKeyMaterial` errors from ``ManifestSigner``.
+    public static let manifestSigningKey: SuiteID = "reserved.manifest-signing.mldsa65"
 }
 
 /// What has to break before a suite's confidentiality is lost.
@@ -71,8 +79,9 @@ public enum CryptoAgilityError: Error, Equatable, Sendable {
 }
 
 /// Length-prefixed, label-separated byte encoding for anything that gets hashed or
-/// bound into an HPKE `info` string. Every field carries a 4-byte big-endian length,
-/// so no two different field sequences can encode to the same bytes.
+/// bound into an HPKE `info` string. Every variable-length field carries a 4-byte
+/// big-endian length and integers are fixed-width 8-byte big-endian, so for a given
+/// field layout no two different values can encode to the same bytes.
 struct Transcript {
     private(set) var bytes = Data()
 

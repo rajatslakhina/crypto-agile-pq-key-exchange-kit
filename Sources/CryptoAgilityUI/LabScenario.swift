@@ -96,6 +96,8 @@ public actor LabScenario {
     private var preparation: Task<Void, Error>?
     private var seeding: Task<Void, Error>?
     private var attacks: Task<[LabRow], Error>?
+    /// How many times records have been seeded (tests assert this stays at 1).
+    private(set) var seedingPasses = 0
     private var originalContent: [String: Data] = [:]
     private var originalPlaintext: [String: Data] = [:]
     private var windowsRun = 0
@@ -172,7 +174,13 @@ public actor LabScenario {
             task = Task { try await self.performPreparation() }
             preparation = task
         }
-        try await task.value
+        do {
+            try await task.value
+        } catch {
+            // A failed step is not cached: the next call retries it.
+            preparation = nil
+            throw error
+        }
     }
 
     private func performPreparation() async throws {
@@ -231,8 +239,9 @@ public actor LabScenario {
 
     // MARK: - Attacks
 
-    /// Computed once; later calls return the same rows. (Running the attacks twice
-    /// would replay manifest #4 against an engine that already applied it.)
+    /// Computed once; later calls return the same rows, including a cached failure.
+    /// (Running the attacks twice would replay manifest #4 against an engine that
+    /// already applied it, so this step is deliberately not retried.)
     public func attackRows() async throws -> [LabRow] {
         let task: Task<[LabRow], Error>
         if let existing = attacks {
@@ -361,12 +370,19 @@ public actor LabScenario {
             task = Task { try await self.performSeeding() }
             seeding = task
         }
-        try await task.value
+        do {
+            try await task.value
+        } catch {
+            // Retrying is safe: `insert` replaces records by id.
+            seeding = nil
+            throw error
+        }
     }
 
     private func performSeeding() async throws {
         try await preparePolicies()
         guard let classicalEra = currentPolicies.first else { return }
+        seedingPasses += 1
         for index in 0..<min(max(0, configuration.recordCount), LabConfiguration.maximumRecordCount) {
             let digits = String(index)
             let id = "note-" + String(repeating: "0", count: max(0, 4 - digits.count)) + digits
