@@ -431,7 +431,8 @@ public actor LabScenario {
     public func runWindow() async throws -> MigrationReport? {
         try await seedRecords()
         let policy = await clientEngine.effectivePolicy()
-        switch try await migrator.runWindow(policy: policy, budget: configuration.windowBudget) {
+        let killed = await clientEngine.tombstones
+        switch try await migrator.runWindow(policy: policy, killed: killed, budget: configuration.windowBudget) {
         case .ran(let report):
             windowsRun += 1
             return report

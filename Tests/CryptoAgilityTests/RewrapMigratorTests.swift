@@ -290,16 +290,57 @@ final class RewrapMigratorTests: XCTestCase {
         XCTAssertNil(stored?.pendingWrap)
     }
 
-    func testRecordsMoveDownOnlyWhenTheirSuiteIsNoLongerPermitted() async throws {
+    func testRecordsMoveDownOnlyWhenTheirSuiteIsKilled() async throws {
         let store = InMemoryRecordStore()
         await store.insert(try protector.protect(Data("x".utf8), id: "r0", policy: afterKill))
         let hybridKilled = policy([classical], sequence: 9, floor: .classical)
+        let migrator = RewrapMigrator(store: store, protector: protector)
 
-        let r = try report(try await RewrapMigrator(store: store, protector: protector).runWindow(policy: hybridKilled, budget: 10))
+        let withoutKill = try report(try await migrator.runWindow(policy: hybridKilled, budget: 10))
+        XCTAssertEqual([withoutKill.rewrapped, withoutKill.remaining], [0, 0], "not permitted is not enough to move down")
+        let untouched = await store.record("r0")
+        XCTAssertEqual(untouched?.wrap.suite, hybrid)
+
+        let r = try report(try await migrator.runWindow(policy: hybridKilled, killed: [hybrid], budget: 10))
         XCTAssertEqual(r.rewrapped, 1)
         let record = await store.record("r0")
         XCTAssertEqual(record?.wrap.suite, classical)
         XCTAssertEqual(try protector.read(try XCTUnwrap(record)), Data("x".utf8))
+    }
+
+    /// The deliberately broken input for the stolen-key case that doesn't re-rank: a
+    /// validly signed manifest that deprecates X-Wing with a past sunset (so it drops
+    /// out of the ranking) and leaves classical active. Stored X-Wing data stays put.
+    func testDeprecatingTheStrongerSuiteDoesNotDowngradeStoredData() async throws {
+        let signer = try ManifestSigner()
+        let clock = TestClock()
+        let engine = try PolicyEngine(
+            trustAnchors: [try signer.trustAnchor()],
+            baseline: try signer.sign(manifest(1, [(hybrid, .active), (classical, .active)])),
+            compiledFloor: .classical,
+            store: InMemoryPolicyStateStore(),
+            clock: { clock.now }
+        )
+        let store = InMemoryRecordStore()
+        let initial = await engine.effectivePolicy()
+        for index in 0..<3 {
+            await store.insert(try protector.protect(Data("h\(index)".utf8), id: "h\(index)", policy: initial))
+        }
+        let before = await store.allRecords()
+        XCTAssertEqual(Set(before.map(\.wrap.suite)), [hybrid])
+
+        _ = try await engine.accept(signer.sign(manifest(2, [(hybrid, .deprecated(sunset: .distantPast)), (classical, .active)])))
+        let deprecatedPolicy = await engine.effectivePolicy()
+        XCTAssertEqual(deprecatedPolicy.ranking, [classical])
+        let killed = await engine.tombstones
+        XCTAssertEqual(killed, [])
+
+        let r = try report(try await RewrapMigrator(store: store, protector: protector).runWindow(policy: deprecatedPolicy, killed: killed, budget: 100))
+        XCTAssertEqual(r.target, classical)
+        XCTAssertEqual([r.rewrapped, r.remaining], [0, 0])
+        let after = await store.allRecords()
+        XCTAssertEqual(after, before, "a deprecation is not a reason to move data down")
+        for record in after { XCTAssertNoThrow(try protector.read(record)) }
     }
 
     // MARK: Concurrency and cancellation

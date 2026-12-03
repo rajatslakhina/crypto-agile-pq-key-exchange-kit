@@ -13,7 +13,8 @@ public struct MigrationReport: Sendable, Equatable {
         case cancelled
     }
 
-    /// The suite records are being moved to: the policy's preferred suite.
+    /// The suite records are being moved to: the highest-ranked suite the keyring
+    /// holds a key for (normally `policy.preferred`).
     public let target: SuiteID
     public var rewrapped = 0
     /// Interrupted re-wraps from an earlier window that verified and were committed.
@@ -35,13 +36,18 @@ public struct MigrationReport: Sendable, Equatable {
     }
 }
 
-/// Moves records' DEK wraps onto the policy's preferred suite, in bounded,
-/// resumable windows sized for `BGProcessingTask`.
+/// Moves records' DEK wraps onto the target suite (the highest-ranked suite the
+/// keyring holds a key for, normally `policy.preferred`), in bounded, resumable
+/// windows sized for `BGProcessingTask`.
 ///
-/// A record moves if its current suite is no longer permitted, or the preferred
-/// suite is at least as strong. A manifest that re-ranks a weaker suite first (a
-/// pipeline bug, or a stolen signing key) never downgrades data already under a
-/// stronger permitted suite; only new data follows the ranking.
+/// A record moves **up or sideways** whenever the target is at least as strong as
+/// its current suite. It moves **down** only if its current suite is killed (pass
+/// the engine's `tombstones` as `killed`). A suite that is merely deprecated,
+/// unlisted, dropped because the manifest is stale, or in a status this build
+/// doesn't know is not a reason to downgrade: the record stays where it is (still
+/// readable, since ``retirableSuites(policy:killed:)`` never reports that key), and
+/// only new data follows the ranking. A kill of the stronger suite does move data
+/// down; see the README's Limits.
 ///
 /// Per record it unwraps the DEK, wraps it under the target suite, **verifies the new
 /// wrap opens to the same DEK**, stages it, then commits it. A window that stops
@@ -68,12 +74,15 @@ public actor RewrapMigrator {
     }
 
     /// Runs one window.
+    /// - Parameter killed: Suites killed on this device (the engine's `tombstones`).
+    ///   Only these are moved *down* to a weaker target; with the default `[]` the
+    ///   migrator never downgrades a record.
     /// - Parameter budget: Maximum units of work: one re-wrap attempt, one pending
     ///   recovery, or one discard of a stale pending wrap each. A re-wrap is two
     ///   writes (stage, then commit) and the others are one, so a window makes at
     ///   most `2 × budget` store writes, and `budget: 0` means zero writes. Negative
     ///   values are treated as zero.
-    public func runWindow(policy: EffectivePolicy, budget: Int) async throws -> WindowResult {
+    public func runWindow(policy: EffectivePolicy, killed: Set<SuiteID> = [], budget: Int) async throws -> WindowResult {
         guard !isRunning else { return .alreadyRunning }
         isRunning = true
         defer { isRunning = false }
@@ -85,10 +94,10 @@ public actor RewrapMigrator {
         var report = MigrationReport(target: target)
         var work = 0
 
-        // A record still has to move if it isn't on the target and either its suite is
-        // no longer permitted or the target is at least as strong (see `needsMove`).
+        // A record still has to move if it isn't on the target and either the target
+        // is at least as strong or its suite is killed (see `needsMove`).
         let stillToMove: (SuiteID) -> Bool = { current in
-            current != target && self.needsMove(current, to: target, policy: policy)
+            current != target && self.needsMove(current, to: target, killed: killed)
         }
         let ids = try await store.recordIDs()
         for (index, id) in ids.enumerated() {
@@ -203,16 +212,14 @@ public actor RewrapMigrator {
         return candidates
     }
 
-    /// A record moves to the preferred suite only if its current suite is no longer
-    /// permitted, or the target is at least as strong. A re-rank that prefers a
-    /// weaker suite (for example a manifest signed with a stolen key ranking classical
-    /// first) never downgrades data that is already under a stronger permitted suite.
-    private func needsMove(_ current: SuiteID, to target: SuiteID, policy: EffectivePolicy) -> Bool {
-        guard policy.permits(current),
-              let currentSuite = protector.registry.suite(current),
+    /// Up or sideways always; down only off a killed suite. (A suite below the floor
+    /// can't be stronger than a permitted target, so the floor needs no case here.)
+    /// A suite this build can't classify is treated as needing to move.
+    private func needsMove(_ current: SuiteID, to target: SuiteID, killed: Set<SuiteID>) -> Bool {
+        guard let currentSuite = protector.registry.suite(current),
               let targetSuite = protector.registry.suite(target)
         else { return true }
-        return targetSuite.securityClass >= currentSuite.securityClass
+        return targetSuite.securityClass >= currentSuite.securityClass || killed.contains(current)
     }
 
     private func rewrap(_ record: ProtectedRecord, to target: SuiteID) throws -> WrappedKey {
