@@ -29,9 +29,19 @@ public struct LabRow: Identifiable, Sendable, Equatable {
     }
 
     public let id: String
+    /// Groups rows on screen.
+    public let section: String
     public let title: String
     public let detail: String
     public let verdict: Verdict
+
+    public init(id: String, section: String, title: String, detail: String, verdict: Verdict) {
+        self.id = id
+        self.section = section
+        self.title = title
+        self.detail = detail
+        self.verdict = verdict
+    }
 }
 
 public struct MigrationSnapshot: Sendable, Equatable {
@@ -51,6 +61,9 @@ public struct MigrationSnapshot: Sendable, Equatable {
 /// server, a current app and a legacy app, three manifests and a set of attacks.
 /// Every row is computed by calling the library; nothing is hard-coded.
 public actor LabScenario {
+    static let transport = "Transport"
+    static let manifestSection = "Policy manifest"
+
     public static let hybrid = XWingHybridSuite.id
     public static let classical = X25519ClassicalSuite.id
 
@@ -151,45 +164,45 @@ public actor LabScenario {
 
     public func negotiationRows() async throws -> [LabRow] {
         try await preparePolicies()
-        let stages = ["#1 classical only", "#2 X-Wing preferred, classical deprecated", "#3 classical killed, floor → hybrid"]
+        let stages = ["Manifest #1 · classical only", "Manifest #2 · X-Wing preferred, classical deprecated", "Manifest #3 · classical killed, floor raised to hybrid"]
         var rows: [LabRow] = []
         for (index, stage) in stages.enumerated() {
             guard index < serverPolicies.count, index < currentPolicies.count, index < legacyPolicies.count else { break }
             let server = serverPolicies[index]
             rows.append(exchange(
-                id: "current-\(index)", title: "Manifest \(stage) · current app",
+                id: "current-\(index)", section: stage, title: "Current app",
                 sender: currentPolicies[index], senderRegistry: .standard, server: server
             ))
             rows.append(exchange(
-                id: "legacy-\(index)", title: "Manifest \(stage) · legacy app",
+                id: "legacy-\(index)", section: stage, title: "Legacy app (classical only)",
                 sender: legacyPolicies[index], senderRegistry: legacyRegistry, server: server
             ))
         }
         // A legacy client that never fetched #3 keeps sending classical after the kill.
         if legacyPolicies.count > 1, let killed = serverPolicies.last {
             rows.append(exchange(
-                id: "legacy-stale", title: "Legacy app still on #2 · server on #3",
+                id: "legacy-stale", section: "Legacy app that missed manifest #3", title: "App on #2, server on #3",
                 sender: legacyPolicies[1], senderRegistry: legacyRegistry, server: killed
             ))
         }
         return rows
     }
 
-    private func exchange(id: String, title: String, sender: EffectivePolicy, senderRegistry: SuiteRegistry, server: EffectivePolicy) -> LabRow {
+    private func exchange(id: String, section: String, title: String, sender: EffectivePolicy, senderRegistry: SuiteRegistry, server: EffectivePolicy) -> LabRow {
         let sealer = EnvelopeSealer(registry: senderRegistry)
         let envelope: Envelope
         do {
             envelope = try sealer.seal(Data("hello".utf8), to: serverKeys.bundle, policy: sender)
         } catch {
-            return LabRow(id: id, title: title, detail: "Refuses to send: \(Self.describe(error))", verdict: .refused)
+            return LabRow(id: id, section: section, title: title, detail: "Refuses to send: \(Self.describe(error))", verdict: .refused)
         }
         do {
             let opened = try EnvelopeOpener().open(envelope, with: serverKeys, policy: server)
-            var detail = "Sealed with \(Self.name(opened.suite)); server opened it"
+            var detail = "Sealed with \(Self.shortName(opened.suite)); server opened it"
             if opened.advisory != nil { detail += " (sender on an older manifest)" }
-            return LabRow(id: id, title: title, detail: detail, verdict: .delivered)
+            return LabRow(id: id, section: section, title: title, detail: detail, verdict: .delivered)
         } catch {
-            return LabRow(id: id, title: title, detail: "Server rejected: \(Self.describe(error))", verdict: .blocked)
+            return LabRow(id: id, section: section, title: title, detail: "Server rejected: \(Self.describe(error))", verdict: .blocked)
         }
     }
 
@@ -209,7 +222,7 @@ public actor LabScenario {
         )
         let strippedEnvelope = try? EnvelopeSealer().seal(Data("secret".utf8), to: stripped, policy: senderOn2)
         rows.append(openAttempt(
-            id: "strip", title: "MITM strips X-Wing from the server's key bundle",
+            id: "strip", section: Self.transport, title: "MITM strips X-Wing from the server's key bundle",
             envelope: strippedEnvelope, policy: serverOn2
         ))
 
@@ -222,7 +235,7 @@ public actor LabScenario {
             )
         }
         rows.append(openAttempt(
-            id: "strip-forge", title: "…and forges the bundle-digest field",
+            id: "strip-forge", section: Self.transport, title: "…and forges the bundle-digest field",
             envelope: forged, policy: serverOn2
         ))
 
@@ -231,12 +244,12 @@ public actor LabScenario {
             Data("secret".utf8), to: serverKeys.bundle, suite: Self.classical, policy: senderOn2
         )
         rows.append(openAttempt(
-            id: "downgrade", title: "Sender picks classical when X-Wing is available",
+            id: "downgrade", section: Self.transport, title: "Sender picks classical when X-Wing is available",
             envelope: downgraded, policy: serverOn2
         ))
 
         // 4. Replay manifest #2 after #3.
-        rows.append(await manifestAttempt(id: "rollback", title: "Replay manifest #2 after #3", manifest: manifests[1]))
+        rows.append(await manifestAttempt(id: "rollback", section: Self.manifestSection, title: "Replay manifest #2 after #3", manifest: manifests[1]))
 
         // 5. A validly signed #4 that tries to revive classical and lower the floor.
         do {
@@ -244,15 +257,15 @@ public actor LabScenario {
             let policy = await clientEngine.effectivePolicy()
             if case .applied(_, let ignored) = outcome, !ignored.isEmpty, !policy.permits(Self.classical) {
                 rows.append(LabRow(
-                    id: "revive", title: "Signed #4 revives classical, lowers floor",
+                    id: "revive", section: Self.manifestSection, title: "Signed #4 revives classical, lowers floor",
                     detail: "Applied, but \(ignored.count) loosening(s) ignored; classical stays killed, floor stays \(policy.floor.rawValue)",
                     verdict: .blocked
                 ))
             } else {
-                rows.append(LabRow(id: "revive", title: "Signed #4 revives classical, lowers floor", detail: "Loosening took effect", verdict: .delivered))
+                rows.append(LabRow(id: "revive", section: Self.manifestSection, title: "Signed #4 revives classical, lowers floor", detail: "Loosening took effect", verdict: .delivered))
             }
         } catch {
-            rows.append(LabRow(id: "revive", title: "Signed #4 revives classical, lowers floor", detail: Self.describe(error), verdict: .blocked))
+            rows.append(LabRow(id: "revive", section: Self.manifestSection, title: "Signed #4 revives classical, lowers floor", detail: Self.describe(error), verdict: .blocked))
         }
 
         // 6–8. Signature and payload forgeries against a would-be manifest #5.
@@ -264,40 +277,40 @@ public actor LabScenario {
         let genuine = try signer.sign(next)
         let forgedBySomeoneElse = try attacker.sign(next)
         rows.append(await manifestAttempt(
-            id: "forge-pq", title: "Valid Ed25519, forged ML-DSA-65",
+            id: "forge-pq", section: Self.manifestSection, title: "Valid Ed25519, forged ML-DSA-65",
             manifest: SignedManifest(payload: genuine.payload, classicalSignature: genuine.classicalSignature, postQuantumSignature: forgedBySomeoneElse.postQuantumSignature)
         ))
         rows.append(await manifestAttempt(
-            id: "forge-classical", title: "Valid ML-DSA-65, forged Ed25519",
+            id: "forge-classical", section: Self.manifestSection, title: "Valid ML-DSA-65, forged Ed25519",
             manifest: SignedManifest(payload: genuine.payload, classicalSignature: forgedBySomeoneElse.classicalSignature, postQuantumSignature: genuine.postQuantumSignature)
         ))
         var tampered = genuine.payload
         tampered.append(contentsOf: Data(" ".utf8))
         rows.append(await manifestAttempt(
-            id: "tamper", title: "Manifest payload edited after signing",
+            id: "tamper", section: Self.manifestSection, title: "Manifest payload edited after signing",
             manifest: SignedManifest(payload: tampered, classicalSignature: genuine.classicalSignature, postQuantumSignature: genuine.postQuantumSignature)
         ))
         return rows
     }
 
-    private func openAttempt(id: String, title: String, envelope: Envelope?, policy: EffectivePolicy) -> LabRow {
+    private func openAttempt(id: String, section: String, title: String, envelope: Envelope?, policy: EffectivePolicy) -> LabRow {
         guard let envelope else {
-            return LabRow(id: id, title: title, detail: "Sender refused to seal", verdict: .refused)
+            return LabRow(id: id, section: section, title: title, detail: "Sender refused to seal", verdict: .refused)
         }
         do {
             _ = try EnvelopeOpener().open(envelope, with: serverKeys, policy: policy)
-            return LabRow(id: id, title: title, detail: "Accepted with \(Self.name(envelope.suite))", verdict: .delivered)
+            return LabRow(id: id, section: section, title: title, detail: "Accepted with \(Self.name(envelope.suite))", verdict: .delivered)
         } catch {
-            return LabRow(id: id, title: title, detail: Self.describe(error), verdict: .blocked)
+            return LabRow(id: id, section: section, title: title, detail: Self.describe(error), verdict: .blocked)
         }
     }
 
-    private func manifestAttempt(id: String, title: String, manifest: SignedManifest) async -> LabRow {
+    private func manifestAttempt(id: String, section: String, title: String, manifest: SignedManifest) async -> LabRow {
         do {
             _ = try await clientEngine.accept(manifest)
-            return LabRow(id: id, title: title, detail: "Accepted", verdict: .delivered)
+            return LabRow(id: id, section: section, title: title, detail: "Accepted", verdict: .delivered)
         } catch {
-            return LabRow(id: id, title: title, detail: Self.describe(error), verdict: .blocked)
+            return LabRow(id: id, section: section, title: title, detail: Self.describe(error), verdict: .blocked)
         }
     }
 
@@ -359,14 +372,22 @@ public actor LabScenario {
         }
     }
 
+    public static func shortName(_ suite: SuiteID) -> String {
+        switch suite {
+        case hybrid: return "X-Wing hybrid"
+        case classical: return "classical X25519"
+        default: return suite.rawValue
+        }
+    }
+
     public static func describe(_ error: Error) -> String {
         guard let error = error as? CryptoAgilityError else { return "unexpected error" }
         switch error {
         case .noAcceptableSuite: return "no acceptable suite, update required"
-        case .suiteNotPermitted(let suite): return "\(name(suite)) is not permitted"
+        case .suiteNotPermitted(let suite): return "\(shortName(suite)) is not permitted"
         case .bundleMismatch: return "bundle digest mismatch"
         case .decryptionFailed: return "decryption failed (transcript bound into HPKE)"
-        case .downgradeDetected(let chosen, let expected): return "downgrade detected: \(name(chosen)) chosen, \(name(expected)) expected"
+        case .downgradeDetected(let chosen, let expected): return "downgrade detected: \(shortName(chosen)) chosen, \(shortName(expected)) expected"
         case .manifestRollback(let current, let offered): return "rollback rejected (#\(offered) < #\(current))"
         case .manifestSignatureInvalid: return "rejected: both signatures are required"
         case .manifestMalformed: return "rejected: malformed manifest"

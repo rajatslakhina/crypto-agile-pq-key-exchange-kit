@@ -46,6 +46,18 @@ public final class AgilityLab {
     }
 }
 
+private extension View {
+    /// Inline titles leave room for the rows; macOS has no title display mode.
+    @ViewBuilder
+    func navigationBarTitleDisplayModeInline() -> some View {
+        #if os(iOS)
+        navigationBarTitleDisplayMode(.inline)
+        #else
+        self
+        #endif
+    }
+}
+
 public enum LabTab: String, CaseIterable, Sendable {
     case negotiation, attacks, rewrap
 }
@@ -68,13 +80,13 @@ public struct AgilityLabView: View {
     public var body: some View {
         TabView(selection: $tab) {
             Tab("Negotiate", systemImage: "arrow.left.arrow.right", value: LabTab.negotiation) {
-                NavigationStack { negotiationList.navigationTitle("Suite negotiation") }
+                NavigationStack { negotiationList.navigationTitle("Suite negotiation").navigationBarTitleDisplayModeInline() }
             }
             Tab("Attacks", systemImage: "shield.lefthalf.filled", value: LabTab.attacks) {
-                NavigationStack { attackList.navigationTitle("Attacks") }
+                NavigationStack { attackList.navigationTitle("Attacks").navigationBarTitleDisplayModeInline() }
             }
             Tab("Re-wrap", systemImage: "key.horizontal", value: LabTab.rewrap) {
-                NavigationStack { rewrapList.navigationTitle("Data at rest") }
+                NavigationStack { rewrapList.navigationTitle("Data at rest").navigationBarTitleDisplayModeInline() }
             }
         }
         .task {
@@ -88,13 +100,11 @@ public struct AgilityLabView: View {
     private var negotiationList: some View {
         List {
             Section {
-                Text("Each row seals a real HPKE message from an app to a server and opens it under the server's policy. Manifests are signed with Ed25519 and ML-DSA-65.")
+                Text("Every row seals a real HPKE message to a server and opens it under the server's policy.")
                     .font(.footnote).foregroundStyle(.secondary)
             }
             if let failure = lab.failure { Section { Text(failure).foregroundStyle(.red) } }
-            Section("App → server, per manifest") {
-                ForEach(lab.negotiation) { RowView(row: $0) }
-            }
+            sections(lab.negotiation)
         }
     }
 
@@ -103,15 +113,24 @@ public struct AgilityLabView: View {
     private var attackList: some View {
         List {
             Section {
-                let blocked = lab.attacks.filter { $0.verdict != .delivered }.count
-                LabeledContent("Attacks defeated", value: "\(blocked) of \(lab.attacks.count)")
+                let defeated = lab.attacks.filter { $0.verdict != .delivered }.count
+                LabeledContent("Attacks defeated", value: "\(defeated) of \(lab.attacks.count)")
                     .font(.headline)
             }
-            Section("Transport") {
-                ForEach(lab.attacks.prefix(3)) { RowView(row: $0) }
-            }
-            Section("Policy manifest") {
-                ForEach(lab.attacks.dropFirst(3)) { RowView(row: $0) }
+            if let failure = lab.failure { Section { Text(failure).foregroundStyle(.red) } }
+            sections(lab.attacks)
+        }
+    }
+
+    /// One `Section` per distinct `LabRow.section`, in first-appearance order.
+    @ViewBuilder
+    private func sections(_ rows: [LabRow]) -> some View {
+        let names = rows.reduce(into: [String]()) { names, row in
+            if !names.contains(row.section) { names.append(row.section) }
+        }
+        ForEach(names, id: \.self) { name in
+            Section(name) {
+                ForEach(rows.filter { $0.section == name }) { RowView(row: $0) }
             }
         }
     }
@@ -121,7 +140,7 @@ public struct AgilityLabView: View {
     private var rewrapList: some View {
         List {
             Section {
-                Text("\(lab.migration.total) notes were written under classical X25519. Manifest #3 kills it. Each background window re-seals up to \(lab.configuration.windowBudget) data keys under X-Wing; note ciphertext is never rewritten.")
+                Text("\(lab.migration.total) notes were written under classical X25519, then manifest #3 killed it. Each background window re-seals up to \(lab.configuration.windowBudget) note keys under X-Wing.")
                     .font(.footnote).foregroundStyle(.secondary)
             }
             Section("Progress") {
