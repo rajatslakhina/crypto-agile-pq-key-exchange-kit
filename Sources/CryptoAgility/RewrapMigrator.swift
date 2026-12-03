@@ -73,6 +73,8 @@ public actor RewrapMigrator {
     private let store: any RecordStore
     private let protector: RecordProtector
     private var isRunning = false
+    /// Counts windows that started, so a retirement check can tell it overlapped one.
+    private var windowsStarted = 0
 
     public init(store: any RecordStore, protector: RecordProtector) {
         self.store = store
@@ -92,6 +94,7 @@ public actor RewrapMigrator {
     public func runWindow(policy: EffectivePolicy, killed: Set<SuiteID> = [], budget: Int) async throws -> WindowResult {
         guard !isRunning else { return .alreadyRunning }
         isRunning = true
+        windowsStarted &+= 1
         defer { isRunning = false }
 
         guard let target = policy.ranking.first(where: { protector.keyring.privateKey(for: $0) != nil }) else {
@@ -224,7 +227,7 @@ public actor RewrapMigrator {
         try await retirable(policy: policy, killed: killed, floor: policy.floor)
     }
 
-    /// Returns `[]` while a window is running on this migrator (see `retirable`).
+    /// Returns `[]` if a window on this migrator overlaps the check (see `retirable`).
     ///
     /// The same check using only signed inputs from ``PolicyEngine/migrationInputs()``:
     /// signed kills and the signed floor. A tombstone or floor planted in stored state
@@ -233,14 +236,13 @@ public actor RewrapMigrator {
         try await retirable(policy: inputs.policy, killed: inputs.killed, floor: inputs.signedFloor)
     }
 
-    /// The check and a re-wrap window never overlap on one migrator: a scan racing a
-    /// window could miss a record the window is moving onto a suite. While a window
-    /// runs the check reports nothing (`[]`, i.e. nothing is safe to destroy yet), and
-    /// a window started during the check returns ``WindowResult/alreadyRunning``.
+    /// A scan racing a window could miss a record the window is moving onto a suite,
+    /// so a check that overlaps any window on this migrator reports nothing (`[]`,
+    /// i.e. nothing is safe to destroy yet): one running when it starts, or one
+    /// started before it finishes. Windows are never refused because of a check.
     private func retirable(policy: EffectivePolicy, killed: Set<SuiteID>, floor: SecurityClass) async throws -> Set<SuiteID> {
         guard !isRunning else { return [] }
-        isRunning = true
-        defer { isRunning = false }
+        let windowsAtStart = windowsStarted
         var candidates = protector.keyring.suites.filter { id in
             guard !policy.permits(id) else { return false }
             if killed.contains(id) { return true }
@@ -252,6 +254,7 @@ public actor RewrapMigrator {
             candidates.remove(record.wrap.suite)
             if let pending = record.pendingWrap { candidates.remove(pending.suite) }
         }
+        guard !isRunning, windowsStarted == windowsAtStart else { return [] }
         return candidates
     }
 

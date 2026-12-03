@@ -529,4 +529,19 @@ final class RewrapMigratorTests: XCTestCase {
         let after = try await migrator.retirableSuites(policy: afterKill, killed: [classical])
         XCTAssertEqual(after, [classical])
     }
+
+    func testWindowStartedDuringARetirementCheckMakesItReportNothing() async throws {
+        let gated = GatedStore(inner: InMemoryRecordStore())
+        let migrator = RewrapMigrator(store: gated, protector: protector)
+        let afterKill = self.afterKill
+
+        let check = Task { try await migrator.retirableSuites(policy: afterKill, killed: [classical]) }
+        await gated.waitUntilEntered()
+        let window = try await migrator.runWindow(policy: afterKill, budget: 10)
+        XCTAssertNotEqual(window, .alreadyRunning, "a check never blocks a window")
+
+        await gated.open()
+        let overlapped = try await check.value
+        XCTAssertEqual(overlapped, [], "the check overlapped a window, so it reports nothing")
+    }
 }
