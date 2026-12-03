@@ -18,9 +18,15 @@ public struct SuiteID: RawRepresentable, Hashable, Comparable, Sendable, Codable
 
     public static func < (lhs: SuiteID, rhs: SuiteID) -> Bool { lhs.rawValue < rhs.rawValue }
 
+    /// Ids with this prefix name things that aren't cipher suites. `SuiteRegistry`
+    /// refuses to register them.
+    public static let reservedPrefix = "reserved."
+
+    public var isReserved: Bool { rawValue.hasPrefix(Self.reservedPrefix) }
+
     /// Not a cipher suite: names the AES-256-GCM layer that encrypts record content,
     /// in `encryptionFailed` / `decryptionFailed` errors from ``RecordProtector``.
-    /// Never registered, so it can never be negotiated.
+    /// `SuiteRegistry` refuses reserved ids, so it can never be negotiated.
     public static let recordContent: SuiteID = "reserved.record-content.aes256gcm"
     /// Not a cipher suite: names the ML-DSA-65 manifest-signing key, in
     /// `invalidKeyMaterial` errors from ``ManifestSigner``.

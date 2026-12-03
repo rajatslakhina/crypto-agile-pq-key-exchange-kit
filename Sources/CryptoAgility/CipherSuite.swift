@@ -187,9 +187,11 @@ public struct SuiteRegistry: Sendable {
     private let suites: [SuiteID: any CipherSuite]
 
     /// If two suites share an id, the first one wins; ids are meant to be unique.
+    /// Ids starting with `reserved.` (see ``SuiteID/recordContent``) are skipped, so
+    /// a reserved id can never be registered and therefore never negotiated.
     public init(_ suites: [any CipherSuite]) {
         var table: [SuiteID: any CipherSuite] = [:]
-        for suite in suites where table[suite.id] == nil {
+        for suite in suites where table[suite.id] == nil && !suite.id.isReserved {
             table[suite.id] = suite
         }
         self.suites = table

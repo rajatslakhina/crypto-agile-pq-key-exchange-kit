@@ -67,7 +67,7 @@ flowchart LR
 
 **Two signatures on the manifest, both required.** The manifest decides which cryptography every device uses, so it is the highest-value target in the system. It is signed with Ed25519 *and* ML-DSA-65, and a device needs both to verify. Accepting either one would make the manifest only as strong as the weaker scheme.
 
-**Verify the exact bytes, then parse those bytes.** The signature covers the transported payload. There is no canonical re-encoding step, so there is no parser-differential or canonicalisation bug to exploit.
+**Verify the exact bytes, then parse those bytes.** The signature covers the transported payload. There is no re-encoding step, so there is no canonicalisation bug to exploit. The signing pipeline should sign only payloads produced by `ManifestCodec.encode`, so the server and every client parse the same JSON the same way.
 
 **Two one-way ratchets: kills are permanent, the floor only rises.** Once a device has seen a suite killed or the floor raised, no later manifest can undo it, even one signed with the real keys. The cost is real: reversing a kill means minting a new suite id or shipping a binary. I accepted that because by the time you kill a suite, devices have re-wrapped data and may have destroyed keys. And because it caps the damage a stolen signing key can do on devices that have already seen the kill: that key can no longer bring the suite back.
 
@@ -79,7 +79,7 @@ flowchart LR
 
 **Two writes per record, verified first.** Unwrap, re-wrap, check the new wrap opens to the same key, stage it, commit it. A window that dies between stage and commit leaves a verified pending wrap that the next window commits. A store write that fails is recorded against that record and the window moves on.
 
-**Ratchet state outlives the manifest that set it.** The tombstones, the floor and the highest sequence seen are stored next to the current manifest and merged on every launch even if that manifest no longer verifies, for example after a build retires its signing anchor. They can only tighten policy, so keeping them needs no signature. Only the choice of *which manifest to use* depends on verification.
+**Ratchet state outlives the manifest that set it.** The tombstones, the floor and the highest sequence seen are stored next to the current manifest and merged on every launch even if that manifest no longer verifies, for example after a build retires its signing anchor. Without a signature they can't revive a kill or lower the floor, so keeping them is safe in that direction. Only the choice of *which manifest to use* depends on verification. The cost is that whoever can write them can still remove suites; see the Limits for how an app detects that.
 
 **A synchronous policy store.** `PolicyEngine` never suspends while making a decision, so the actor serialises every `accept`. With an async store, two accepts could interleave across `await` and persist an older manifest over a newer one. Keychain calls are synchronous anyway.
 
@@ -94,7 +94,12 @@ flowchart LR
 - **No replay protection for envelopes.** Track message ids at the application layer.
 - **Bundle authenticity is your identity layer's job.** The library detects a bundle altered in transit (the digest is bound into every envelope), but it can't tell you a bundle belongs to who it claims.
 - **The device clock is trusted** for manifest expiry and deprecation sunsets. Winding the clock back can stretch a deprecated suite's life. It can't revive a killed suite or lower the floor.
-- **Rollback protection is only as durable as `PolicyStateStore`.** The package ships an in-memory store. In an app, use the Keychain. If the state is *wiped*, the device falls back to the compiled baseline (tombstones from the baseline survive; later ones don't). If it is *unreadable*, `PolicyEngine.init` throws rather than overwrite it, and the app must decide what to do. Stored ratchets aren't signed. Anyone who can write the app's Keychain items can delete them, or inflate `highestSequence` so that every later manifest is rejected as a rollback: a freeze that blocks future kills. They can also add tombstones until no suite is usable, which no signed manifest can undo. Nobody can use them to revive a kill or lower the floor. Two flags let an app detect tampering and decide whether to reset the store: `PolicyEngine.hasUnverifiedHighWater` for the freeze (equivalently, a `manifestRollback` whose `current` exceeds `currentManifest.sequence`), and `PolicyEngine.hasUnusablePolicy` for "nothing usable, although the current manifest permits something".
+- **Rollback protection is only as durable as `PolicyStateStore`.** The package ships an in-memory store. In an app, use the Keychain. If the state is *wiped*, the device falls back to the compiled baseline (tombstones from the baseline survive; later ones don't). If it is *unreadable*, `PolicyEngine.init` throws rather than overwrite it, and the app must decide what to do. Stored ratchets aren't signed. Anyone who can write the app's Keychain items can delete them, or inflate `highestSequence` so that every later manifest is rejected as a rollback: a freeze that blocks future kills. They can also add tombstones, which no signed manifest can undo. Tombstoning only the hybrid suite while the manifest still permits classical silently moves every new seal and record wrap to classical. Tombstoning everything leaves nothing usable. Nobody can use stored state to revive a kill or lower the floor. Three flags let an app detect tampering and decide whether to reset the store:
+  - `PolicyEngine.hasUnverifiedHighWater` detects the freeze (equivalently, a `manifestRollback` whose `current` exceeds `currentManifest.sequence`).
+  - `PolicyEngine.ratchetsOverrideManifest` detects stored ratchets changing which suite new data uses, including the silent downgrade.
+  - `PolicyEngine.hasUnusablePolicy` detects "nothing usable, although the current manifest permits something".
+  
+  Deleting stored state outright can't be detected; it only falls back to the compiled baseline.
 - **A stolen signing key can still do damage.** It can kill suites (denial of service) and re-rank suites that are still permitted. It can't revive a kill or lower the floor on a device that has already seen them.
 - **Keys aren't persisted or zeroised.** `SuitePrivateKey` is plain `Data` in memory. Store it in the Keychain, ideally wrapped by a Secure Enclave key.
 - **Each migration window reads every record** to report an exact `remaining` count. That's fine for thousands of records. For millions, add a "needs migration" index to your store.
@@ -102,7 +107,7 @@ flowchart LR
 ## Using it
 
 ```swift
-.package(url: "https://github.com/rajatslakhina/crypto-agile-pq-key-exchange-kit.git", from: "1.5.0")
+.package(url: "https://github.com/rajatslakhina/crypto-agile-pq-key-exchange-kit.git", from: "1.6.0")
 ```
 
 ```swift
@@ -134,9 +139,9 @@ task.expirationHandler = { window.cancel() }
 
 ## Verification
 
-- `swift build -Xswiftc -warnings-as-errors` and `swift test -Xswiftc -warnings-as-errors` on a clean tree: **96 tests, 0 failures** (86 in `CryptoAgilityTests`, 10 in `CryptoAgilityUITests`). Run locally with Xcode 27.2 / Swift 6.4.2 on macOS 27.2.1.
+- `swift build -Xswiftc -warnings-as-errors` and `swift test -Xswiftc -warnings-as-errors` on a clean tree: **103 tests, 0 failures** (91 in `CryptoAgilityTests`, 12 in `CryptoAgilityUITests`). Run locally with Xcode 27.2 / Swift 6.4.2 on macOS 27.2.1.
 - `xcodebuild -scheme CryptoAgility-Package -destination 'generic/platform=iOS Simulator' build` succeeds, locally and in CI.
-- CI: [GitHub Actions](https://github.com/rajatslakhina/crypto-agile-pq-key-exchange-kit/actions) runs two jobs on `macos-26` for every push to `main` and every pull request: `swift build` + `swift test` with warnings as errors (the full 96 tests), and an `xcodebuild` build for the iOS Simulator. The workflow uses the runner image's default Xcode, and each run's log records which one.
+- CI: [GitHub Actions](https://github.com/rajatslakhina/crypto-agile-pq-key-exchange-kit/actions) runs two jobs on `macos-26` for every push to `main` and every pull request: `swift build` + `swift test` with warnings as errors (the full 103 tests), and an `xcodebuild` build for the iOS Simulator. The workflow uses the runner image's default Xcode, and each run's log records which one.
 
 ## License
 

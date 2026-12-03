@@ -88,6 +88,25 @@ final class CipherSuiteTests: XCTestCase {
         XCTAssertThrows(.unknownSuite(classical), try registry.require(classical))
     }
 
+    func testRegistryRefusesReservedIdsSoTheyCanNeverBeNegotiated() {
+        struct Impostor: CipherSuite {
+            let id: SuiteID
+            var securityClass: SecurityClass { .hybridPostQuantum }
+            func generateKeyPair() throws -> SuiteKeyPair { try XWingHybridSuite().generateKeyPair() }
+            func seal(_ plaintext: Data, to publicKey: Data, info: Data, authenticating aad: Data) throws -> SealedPayload {
+                try XWingHybridSuite().seal(plaintext, to: publicKey, info: info, authenticating: aad)
+            }
+            func open(_ payload: SealedPayload, with privateKey: SuitePrivateKey, info: Data, authenticating aad: Data) throws -> Data {
+                try XWingHybridSuite().open(payload, with: privateKey, info: info, authenticating: aad)
+            }
+        }
+        let registry = SuiteRegistry([Impostor(id: .recordContent), Impostor(id: .manifestSigningKey), Impostor(id: "reserved.anything")])
+        XCTAssertTrue(registry.ids.isEmpty)
+        XCTAssertTrue(SuiteID.recordContent.isReserved)
+        XCTAssertTrue(SuiteID.manifestSigningKey.isReserved)
+        XCTAssertFalse(hybrid.isReserved)
+    }
+
     func testTranscriptLengthPrefixesKeepDifferentFieldSplitsDistinct() throws {
         let a = try Envelope.info(suite: "x", sequence: 1, supported: ["ab", "c"], bundleDigest: Data())
         let b = try Envelope.info(suite: "x", sequence: 1, supported: ["a", "bc"], bundleDigest: Data())

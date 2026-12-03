@@ -274,8 +274,11 @@ final class PolicyEngineTests: XCTestCase {
     /// listing one suite twice is refused outright, in either order.
     func testManifestListingASuiteTwiceIsRejectedAsMalformed() async throws {
         let e = try engine()
-        await assertThrowsAsync(.manifestMalformed) { try await e.accept(self.signer.sign(manifest(2, [(classical, .active), (classical, .killed)]))) }
-        await assertThrowsAsync(.manifestMalformed) { try await e.accept(self.signer.sign(manifest(2, [(classical, .killed), (classical, .active)]))) }
+        // Signed as raw bytes, because `sign(_:)` itself refuses duplicates (next test).
+        let first = try signer.sign(payload: ManifestCodec.encode(manifest(2, [(classical, .active), (classical, .killed)])))
+        let second = try signer.sign(payload: ManifestCodec.encode(manifest(2, [(classical, .killed), (classical, .active)])))
+        await assertThrowsAsync(.manifestMalformed) { try await e.accept(first) }
+        await assertThrowsAsync(.manifestMalformed) { try await e.accept(second) }
         let tombstones = await e.tombstones
         XCTAssertEqual(tombstones, [])
     }
@@ -294,6 +297,39 @@ final class PolicyEngineTests: XCTestCase {
         let healthy = try engine()
         let notFlagged = await healthy.hasUnverifiedHighWater
         XCTAssertFalse(notFlagged)
+    }
+
+    func testSignerRefusesToMintAManifestThatListsASuiteTwice() {
+        XCTAssertThrows(.manifestMalformed, try signer.sign(manifest(2, [(hybrid, .active), (hybrid, .killed)])))
+    }
+
+    /// The silent downgrade: tombstoning only the hybrid suite while the manifest still
+    /// permits classical moves every new seal to classical. Nothing is empty, so only
+    /// `ratchetsOverrideManifest` can see it.
+    func testTombstoningOnlyTheStrongestSuiteIsFlaggedAsAnOverride() async throws {
+        let m2 = manifest(1, [(hybrid, .active), (classical, .deprecated(sunset: t0.addingTimeInterval(1_000)))])
+        let tampered = PolicyState(manifest: try signer.sign(m2), tombstones: [hybrid], floor: .classical, highestSequence: 1)
+        let e = try engine(baseline: m2, store: InMemoryPolicyStateStore(tampered))
+        let ranking = await e.effectivePolicy().ranking
+        XCTAssertEqual(ranking, [classical])
+        let unusable = await e.hasUnusablePolicy
+        XCTAssertFalse(unusable, "something is still usable, which is what makes this downgrade silent")
+        let override = await e.ratchetsOverrideManifest
+        XCTAssertTrue(override)
+
+        let healthy = try engine(baseline: m2)
+        let healthyOverride = await healthy.ratchetsOverrideManifest
+        XCTAssertFalse(healthyOverride)
+    }
+
+    func testRevivalOfAKilledSuiteIsReportedAsAnOverride() async throws {
+        let e = try engine(baseline: manifest(1, [(hybrid, .active), (classical, .active)]))
+        _ = try await e.accept(signer.sign(manifest(2, [(classical, .killed), (hybrid, .killed)])))
+        _ = try await e.accept(signer.sign(manifest(3, [(classical, .active)])))
+        let unusable = await e.hasUnusablePolicy
+        let override = await e.ratchetsOverrideManifest
+        XCTAssertTrue(unusable)
+        XCTAssertTrue(override)
     }
 
     func testAStoreThatFailsToLoadFailsInitialisationInsteadOfBeingOverwritten() throws {

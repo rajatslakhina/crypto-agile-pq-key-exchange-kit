@@ -76,6 +76,9 @@ public actor LabScenario {
     public static let classical = X25519ClassicalSuite.id
 
     private let configuration: LabConfiguration
+    /// The scenario's clock: manifests are stamped from it and every engine checks
+    /// them against it, so a custom `now` behaves consistently.
+    private let now: Date
     private let signer: ManifestSigner
     private let manifests: [SignedManifest]   // #1, #2, #3
     private let revival: SignedManifest       // #4: validly signed, tries to loosen
@@ -98,12 +101,18 @@ public actor LabScenario {
     private var attacks: Task<[LabRow], Error>?
     /// How many times records have been seeded (tests assert this stays at 1).
     private(set) var seedingPasses = 0
+    /// Test hook: the next N preparation attempts fail before doing any work.
+    private var injectedPreparationFailures = 0
+    func injectPreparationFailures(_ count: Int) { injectedPreparationFailures = max(0, count) }
+    /// How many preparation attempts have run to completion (tests assert 1).
+    private(set) var completedPreparations = 0
     private var originalContent: [String: Data] = [:]
     private var originalPlaintext: [String: Data] = [:]
     private var windowsRun = 0
 
     public init(configuration: LabConfiguration, now: Date = Date()) throws {
         self.configuration = configuration
+        self.now = now
         let signer = try ManifestSigner()
         self.signer = signer
         let issued = now.addingTimeInterval(-60)
@@ -141,7 +150,8 @@ public actor LabScenario {
             trustAnchors: [try signer.trustAnchor()],
             baseline: manifests[0],
             compiledFloor: configuration.compiledFloor,
-            store: InMemoryPolicyStateStore()
+            store: InMemoryPolicyStateStore(),
+            clock: { now }
         )
         protector = RecordProtector(keyring: deviceKeys)
         migrator = RewrapMigrator(store: store, protector: protector)
@@ -151,12 +161,14 @@ public actor LabScenario {
 
     /// Walks a fresh engine through manifests #1–#3, snapshotting the policy each time.
     private func walk(registry: SuiteRegistry, floor: SecurityClass) async throws -> [EffectivePolicy] {
+        let now = self.now
         let engine = try PolicyEngine(
             trustAnchors: [try signer.trustAnchor()],
             baseline: manifests[0],
             compiledFloor: floor,
             registry: registry,
-            store: InMemoryPolicyStateStore()
+            store: InMemoryPolicyStateStore(),
+            clock: { now }
         )
         var policies = [await engine.effectivePolicy()]
         for manifest in manifests.dropFirst() {
@@ -177,18 +189,24 @@ public actor LabScenario {
         do {
             try await task.value
         } catch {
-            // A failed step is not cached: the next call retries it.
-            preparation = nil
+            // A failed step is not cached: the next call retries it. Only clear the
+            // memo if it still holds *this* task; a retry may already have replaced it.
+            if preparation == task { preparation = nil }
             throw error
         }
     }
 
     private func performPreparation() async throws {
+        if injectedPreparationFailures > 0 {
+            injectedPreparationFailures -= 1
+            throw CryptoAgilityError.noAcceptableSuite
+        }
         serverPolicies = try await walk(registry: .standard, floor: .classical)
         currentPolicies = try await walk(registry: .standard, floor: configuration.compiledFloor)
         legacyPolicies = try await walk(registry: legacyRegistry, floor: .classical)
         _ = try await clientEngine.accept(manifests[1])
         _ = try await clientEngine.accept(manifests[2])
+        completedPreparations += 1
     }
 
     // MARK: - Negotiation
@@ -316,7 +334,7 @@ public actor LabScenario {
         // 6–8. Signature and payload forgeries against a would-be manifest #5.
         let attacker = try ManifestSigner()
         let next = SuiteManifest(
-            sequence: 5, issuedAt: Date().addingTimeInterval(-60), expiresAt: Date().addingTimeInterval(3600),
+            sequence: 5, issuedAt: now.addingTimeInterval(-60), expiresAt: now.addingTimeInterval(3600),
             minimumClass: .classical, entries: [.init(suite: Self.classical, status: .active)]
         )
         let genuine = try signer.sign(next)
@@ -373,8 +391,9 @@ public actor LabScenario {
         do {
             try await task.value
         } catch {
-            // Retrying is safe: `insert` replaces records by id.
-            seeding = nil
+            // Retrying is safe: `insert` replaces records by id. Only clear the memo if
+            // it still holds *this* task.
+            if seeding == task { seeding = nil }
             throw error
         }
     }

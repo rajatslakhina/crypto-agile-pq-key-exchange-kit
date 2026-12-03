@@ -162,7 +162,7 @@ public struct AgilityLabView: View {
                 Text("Every row seals a real HPKE message to a server and opens it under the server's policy.")
                     .font(.footnote).foregroundStyle(.secondary)
             }
-            if let failure = lab.failure { Section { Text(failure).foregroundStyle(.red) } }
+            failureSection
             Section("At a glance") { matrix }
             sections(lab.negotiation)
         }
@@ -219,10 +219,21 @@ public struct AgilityLabView: View {
                 LabeledContent("Attacks defeated", value: "\(defeated) of \(lab.attacks.count)")
                     .font(.headline)
             }
-            if let failure = lab.failure { Section { Text(failure).foregroundStyle(.red) } }
+            failureSection
             sections(lab.attacks)
         }
         .compactSectionSpacing()
+    }
+
+    /// The setup error, if any, with a way to try again.
+    @ViewBuilder
+    private var failureSection: some View {
+        if let failure = lab.failure {
+            Section {
+                Text(failure).foregroundStyle(.red)
+                Button("Retry") { Task { await lab.prepare() } }
+            }
+        }
     }
 
     /// One `Section` per distinct `LabRow.section`, in first-appearance order.

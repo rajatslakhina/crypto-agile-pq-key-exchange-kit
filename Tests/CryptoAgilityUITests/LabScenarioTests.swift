@@ -127,6 +127,34 @@ final class LabScenarioTests: XCTestCase {
         XCTAssertEqual(snapshot.total, LabConfiguration.maximumRecordCount)
     }
 
+    func testFailedPreparationIsRetriedOnceEvenUnderConcurrentRetries() async throws {
+        let scenario = try LabScenario(configuration: LabConfiguration(recordCount: 2))
+        await scenario.injectPreparationFailures(1)
+        async let a = scenario.negotiationRows()
+        async let b = scenario.negotiationRows()
+        let aRows = try? await a
+        let bRows = try? await b
+        let firstAttempt = [aRows != nil, bRows != nil]
+        XCTAssertEqual(firstAttempt, [false, false], "both callers share the one failing attempt")
+
+        async let c = scenario.negotiationRows()
+        async let d = scenario.attackRows()
+        let (rows, attacks) = try await (c, d)
+        XCTAssertEqual(rows.count, 7)
+        XCTAssertTrue(attacks.allSatisfy { $0.verdict == .blocked })
+        let completed = await scenario.completedPreparations
+        XCTAssertEqual(completed, 1, "concurrent retries share one preparation; a second would replay #2 into a rollback")
+    }
+
+    func testCustomClockInThePastStillProducesTheFullScenario() async throws {
+        let scenario = try LabScenario(configuration: LabConfiguration(recordCount: 2), now: Date(timeIntervalSince1970: 0))
+        let rows = try await scenario.attackRows()
+        XCTAssertEqual(rows.count, 8)
+        XCTAssertTrue(rows.allSatisfy { $0.verdict == .blocked }, rows.map(\.detail).joined(separator: "\n"))
+        let negotiation = try await scenario.negotiationRows()
+        XCTAssertEqual(negotiation.count, 7)
+    }
+
     func testConfigurationClampsNegativeCountsToZero() {
         let configuration = LabConfiguration(recordCount: -3, windowBudget: Int.min)
         XCTAssertEqual(configuration.recordCount, 0)

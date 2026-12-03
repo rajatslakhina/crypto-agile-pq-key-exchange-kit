@@ -238,13 +238,31 @@ public actor PolicyEngine {
     /// A server that legitimately kills everything this build can run does *not*
     /// set this flag: that case is `ranking.isEmpty` with the manifest agreeing.
     public var hasUnusablePolicy: Bool {
+        let (actual, withoutRatchets) = rankingsWithAndWithoutRatchets()
+        return actual.ranking.isEmpty && !withoutRatchets.ranking.isEmpty
+    }
+
+    /// True when the device's stored ratchets change which suite new data is
+    /// written with: the current manifest on its own would prefer a different suite
+    /// (or any suite at all) than the one the device actually uses. It covers
+    /// `hasUnusablePolicy` and the subtler case of a tombstone on only the strongest
+    /// suite, which silently moves new seals to a weaker one the manifest still
+    /// permits. A legitimate cause is a manifest trying to revive a suite this
+    /// device saw killed; otherwise it means the stored state was tampered with.
+    public var ratchetsOverrideManifest: Bool {
+        let (actual, withoutRatchets) = rankingsWithAndWithoutRatchets()
+        return actual.preferred != withoutRatchets.preferred
+    }
+
+    /// The real policy, and the policy the current manifest and compiled floor
+    /// would give on their own (only the manifest's own kills, no stored ratchets).
+    private func rankingsWithAndWithoutRatchets() -> (EffectivePolicy, EffectivePolicy) {
         let now = clock()
         let actual = EffectivePolicy.evaluate(manifest: current, floor: effectiveFloor, tombstones: state.tombstones, registry: registry, now: now)
-        guard actual.ranking.isEmpty else { return false }
         let withoutRatchets = EffectivePolicy.evaluate(
             manifest: current, floor: max(compiledFloor, current.minimumClass), tombstones: Self.kills(in: current), registry: registry, now: now
         )
-        return !withoutRatchets.ranking.isEmpty
+        return (actual, withoutRatchets)
     }
     public var effectiveFloor: SecurityClass { max(compiledFloor, state.floor) }
 

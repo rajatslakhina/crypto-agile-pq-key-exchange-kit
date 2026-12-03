@@ -117,11 +117,19 @@ public struct ManifestSigner: Sendable {
         )
     }
 
+    /// Refuses (with `manifestMalformed`) to sign a manifest that lists a suite twice,
+    /// because every client would reject it.
     public func sign(_ manifest: SuiteManifest) throws -> SignedManifest {
-        try sign(payload: ManifestCodec.encode(manifest))
+        guard Set(manifest.entries.map(\.suite)).count == manifest.entries.count else {
+            throw CryptoAgilityError.manifestMalformed
+        }
+        return try sign(payload: ManifestCodec.encode(manifest))
     }
 
-    /// Signs arbitrary bytes. Useful for exercising the parser with signed-but-malformed input.
+    /// Signs arbitrary bytes. Meant for tests that exercise the parser with
+    /// signed-but-malformed input. A real signing pipeline should sign only payloads
+    /// produced by `ManifestCodec.encode`, so the server and every client parse the
+    /// same JSON the same way.
     public func sign(payload: Data) throws -> SignedManifest {
         let message = ManifestCodec.signedBytes(payload)
         do {

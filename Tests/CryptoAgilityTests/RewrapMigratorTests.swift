@@ -211,6 +211,21 @@ final class RewrapMigratorTests: XCTestCase {
         XCTAssertEqual(r.remaining, 0, "the record is already on the target suite")
     }
 
+    func testDiscardingAStalePendingWrapCountsAgainstTheBudget() async throws {
+        let store = InMemoryRecordStore()
+        let record = try protector.protect(Data("x".utf8), id: "r0", policy: afterKill)
+        await store.insert(record)
+        let dek = try protector.unwrap(record.wrap, recordID: "r0")
+        let stale = try protector.wrap(dek, recordID: "r0", suite: classical)
+        await store.stagePendingWrap(stale, for: "r0")
+
+        let r = try report(try await RewrapMigrator(store: store, protector: protector).runWindow(policy: afterKill, budget: 0))
+        XCTAssertEqual(r.discardedPending, 0, "a budget of zero means zero writes")
+        XCTAssertEqual(r.stopReason, .budgetExhausted)
+        let pending = await store.record("r0")?.pendingWrap
+        XCTAssertEqual(pending, stale)
+    }
+
     func testPendingWrapForAStaleTargetIsDiscarded() async throws {
         let store = InMemoryRecordStore()
         let record = try protector.protect(Data("x".utf8), id: "r0", policy: afterKill)
