@@ -223,11 +223,17 @@ public actor RewrapMigrator {
     ///
     /// This form retires below `policy.floor`, which includes the stored (unsigned)
     /// floor; prefer ``retirableSuites(_:)``, which uses only signed inputs.
+    ///
+    /// Returns `[]` (nothing safe to destroy yet) if a re-wrap window on this migrator
+    /// is running when the check starts or starts before it finishes; windows are
+    /// never refused because of a check. Retry after the window completes.
     public func retirableSuites(policy: EffectivePolicy, killed: Set<SuiteID> = []) async throws -> Set<SuiteID> {
         try await retirable(policy: policy, killed: killed, floor: policy.floor)
     }
 
-    /// Returns `[]` if a window on this migrator overlaps the check (see `retirable`).
+    /// Returns `[]` (nothing safe to destroy yet) if a re-wrap window on this migrator
+    /// is running when the check starts or starts before it finishes; windows are
+    /// never refused because of a check. Retry after the window completes.
     ///
     /// The same check using only signed inputs from ``PolicyEngine/migrationInputs()``:
     /// signed kills and the signed floor. A tombstone or floor planted in stored state
