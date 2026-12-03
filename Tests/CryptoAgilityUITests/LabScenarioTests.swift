@@ -74,6 +74,42 @@ final class LabScenarioTests: XCTestCase {
         XCTAssertEqual(try row(rows, "current-1").verdict, .delivered)
     }
 
+    func testConcurrentFirstCallsShareOnePreparationAndAttacksAreComputedOnce() async throws {
+        let scenario = try LabScenario(configuration: LabConfiguration(recordCount: 4))
+        async let negotiation = scenario.negotiationRows()
+        async let attacks = scenario.attackRows()
+        async let again = scenario.attackRows()
+        let (n, a, b) = try await (negotiation, attacks, again)
+        XCTAssertEqual(n.count, 7)
+        XCTAssertEqual(a.count, 8)
+        XCTAssertEqual(a, b)
+        XCTAssertTrue(a.allSatisfy { $0.verdict == .blocked })
+        let third = try await scenario.attackRows()
+        XCTAssertEqual(third, a, "a later call must not replay manifest #4 and report it as a failure")
+    }
+
+    func testConcurrentWindowAndSnapshotSeedOnceAndNeverReportChangedContent() async throws {
+        let scenario = try LabScenario(configuration: LabConfiguration(recordCount: 6, windowBudget: 6))
+        async let report = scenario.runWindow()
+        async let snapshot = scenario.migrationSnapshot()
+        _ = try await (report, snapshot)
+        let after = try await scenario.migrationSnapshot()
+        XCTAssertEqual(after.total, 6)
+        XCTAssertEqual(after.contentChanged, 0)
+        XCTAssertEqual(after.readable, 6)
+    }
+
+    func testNegativeCountsSetAfterInitialisationDoNotTrap() async throws {
+        var configuration = LabConfiguration(recordCount: 3, windowBudget: 3)
+        configuration.recordCount = -10
+        configuration.windowBudget = -10
+        let scenario = try LabScenario(configuration: configuration)
+        let snapshot = try await scenario.migrationSnapshot()
+        XCTAssertEqual(snapshot.total, 0)
+        let report = try await scenario.runWindow()
+        XCTAssertEqual(report?.rewrapped, 0)
+    }
+
     func testConfigurationClampsNegativeCountsToZero() {
         let configuration = LabConfiguration(recordCount: -3, windowBudget: Int.min)
         XCTAssertEqual(configuration.recordCount, 0)

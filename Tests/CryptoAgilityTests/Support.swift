@@ -91,6 +91,7 @@ actor GatedStore: RecordStore {
     let inner: InMemoryRecordStore
     private var entered = false
     private var isOpen = false
+    private var calls = 0
     private var enteredWaiters: [CheckedContinuation<Void, Never>] = []
     private var gate: CheckedContinuation<Void, Never>?
 
@@ -107,7 +108,12 @@ actor GatedStore: RecordStore {
         gate = nil
     }
 
+    /// Only the first call is held. If the migrator lacked its single-flight guard,
+    /// a second window would pass straight through and the test's
+    /// `.alreadyRunning` assertion would fail instead of hanging.
     func recordIDs() async throws -> [String] {
+        calls += 1
+        guard calls == 1 else { return await inner.recordIDs() }
         entered = true
         let waiters = enteredWaiters
         enteredWaiters = []
@@ -119,6 +125,17 @@ actor GatedStore: RecordStore {
     func stagePendingWrap(_ wrap: WrappedKey, for id: String) async throws { await inner.stagePendingWrap(wrap, for: id) }
     func commitPendingWrap(for id: String) async throws { await inner.commitPendingWrap(for: id) }
     func discardPendingWrap(for id: String) async throws { await inner.discardPendingWrap(for: id) }
+}
+
+/// Forwards to an in-memory store, but `discardPendingWrap` always throws.
+actor DiscardFailingStore: RecordStore {
+    let inner: InMemoryRecordStore
+    init(inner: InMemoryRecordStore) { self.inner = inner }
+    func recordIDs() async throws -> [String] { await inner.recordIDs() }
+    func record(_ id: String) async throws -> ProtectedRecord? { await inner.record(id) }
+    func stagePendingWrap(_ wrap: WrappedKey, for id: String) async throws { await inner.stagePendingWrap(wrap, for: id) }
+    func commitPendingWrap(for id: String) async throws { await inner.commitPendingWrap(for: id) }
+    func discardPendingWrap(for id: String) async throws { throw CocoaError(.fileWriteUnknown) }
 }
 
 /// Cancels the calling task during the `cancelOnFetch`-th `record(_:)` call.

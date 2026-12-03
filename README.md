@@ -42,6 +42,7 @@ flowchart LR
 | A manifest is applied only if **both** its Ed25519 and its ML-DSA-65 signature verify against the same pinned anchor. One genuine signature plus one forged one is rejected, in both directions. | `testManifestWithOnlyOneGenuineSignatureIsRejectedEitherWay` |
 | Signatures are domain-separated: a signature over the bare payload, without the context string, doesn't verify. | `testSignaturesOverTheBarePayloadWithoutTheContextDoNotVerify` |
 | Sequence numbers never go backwards, across relaunches too, and a second manifest with the current sequence is rejected. | `testLowerSequenceIsRejectedAsRollback`, `testStateSurvivesRelaunchIncludingRollbackProtectionAndTombstones`, `testByteIdenticalReplayIsANoOpButADifferentManifestWithTheSameSequenceIsRejected` |
+| Ratchets and rollback protection survive a later build that drops the old signing anchor: the stored manifest stops being used, but its tombstones, floor and highest sequence are kept. A store that fails to load fails initialisation instead of being overwritten. | `testRatchetsAndRollbackProtectionSurviveDroppingTheOldAnchor`, `testStoredManifestFromAnUnpinnedIdentityIsNotUsedButItsRatchetsStillApply`, `testAStoreThatFailsToLoadFailsInitialisationInsteadOfBeingOverwritten` |
 | **Kills are permanent.** A validly signed manifest that revives a killed suite is applied for everything else; the revival is ignored and reported. | `testKillIsPermanentEvenAgainstAValidlySignedRevival` |
 | **The floor only rises**, and the compiled-in floor beats any manifest. | `testFloorOnlyRises`, `testCompiledFloorOverridesAPermissiveManifest` |
 | A stale (expired) manifest only tightens policy: deprecated suites stop working, active ones keep working, so an offline app never bricks. | `testStaleManifestDropsDeprecatedSuitesButKeepsActiveOnes`, `testExpiredBaselineIsTrustedButEvaluatesAsStale` |
@@ -75,7 +76,9 @@ flowchart LR
 
 **Re-wrap the 32-byte key, not the data.** Each record's content is encrypted once with a random AES-256-GCM key, and only that key is sealed with a suite. Changing suites costs one KEM operation per record, however large the record is. Rejected: re-encrypting content, which is slow, battery-hungry and risks corrupting data in a background task.
 
-**Two writes per record, verified first.** Unwrap, re-wrap, check the new wrap opens to the same key, stage it, commit it. A window that dies between stage and commit leaves a verified pending wrap that the next window commits.
+**Two writes per record, verified first.** Unwrap, re-wrap, check the new wrap opens to the same key, stage it, commit it. A window that dies between stage and commit leaves a verified pending wrap that the next window commits. A store write that fails is recorded against that record and the window moves on.
+
+**Ratchet state outlives the manifest that set it.** The tombstones, the floor and the highest sequence seen are stored next to the current manifest and merged on every launch even if that manifest no longer verifies, for example after a build retires its signing anchor. They can only tighten policy, so keeping them needs no signature. Only the choice of *which manifest to use* depends on verification.
 
 **A synchronous policy store.** `PolicyEngine` never suspends while making a decision, so the actor serialises every `accept`. With an async store, two accepts could interleave across `await` and persist an older manifest over a newer one. Keychain calls are synchronous anyway.
 
@@ -89,7 +92,7 @@ flowchart LR
 - **No replay protection for envelopes.** Track message ids at the application layer.
 - **Bundle authenticity is your identity layer's job.** The library detects a bundle altered in transit (the digest is bound into every envelope), but it can't tell you a bundle belongs to who it claims.
 - **The device clock is trusted** for manifest expiry and deprecation sunsets. Winding the clock back can stretch a deprecated suite's life. It can't revive a killed suite or lower the floor.
-- **Rollback protection is only as durable as `PolicyStateStore`.** The package ships an in-memory store. In an app, use the Keychain. If the state is wiped, the device falls back to the compiled baseline's sequence (tombstones from the baseline survive; later ones don't).
+- **Rollback protection is only as durable as `PolicyStateStore`.** The package ships an in-memory store. In an app, use the Keychain. If the state is *wiped*, the device falls back to the compiled baseline (tombstones from the baseline survive; later ones don't). If it is *unreadable*, `PolicyEngine.init` throws rather than overwrite it, and the app must decide what to do. Stored ratchets aren't signed: anyone who can write the app's Keychain items can delete them, but nobody can use them to loosen policy.
 - **A stolen signing key can still do damage.** It can kill suites (denial of service) and re-rank suites that are still permitted. It can't revive a kill or lower the floor on a device that has already seen them.
 - **Keys aren't persisted or zeroised.** `SuitePrivateKey` is plain `Data` in memory. Store it in the Keychain, ideally wrapped by a Secure Enclave key.
 - **Each migration window reads every record** to report an exact `remaining` count. That's fine for thousands of records. For millions, add a "needs migration" index to your store.
@@ -97,7 +100,7 @@ flowchart LR
 ## Using it
 
 ```swift
-.package(url: "https://github.com/rajatslakhina/crypto-agile-pq-key-exchange-kit.git", from: "1.0.0")
+.package(url: "https://github.com/rajatslakhina/crypto-agile-pq-key-exchange-kit.git", from: "1.3.0")
 ```
 
 ```swift
@@ -120,17 +123,18 @@ let envelope = try EnvelopeSealer().seal(message, to: recipientBundle, policy: p
 // Receiving:
 let opened = try EnvelopeOpener().open(envelope, with: myKeyring, policy: policy)
 
-// Data at rest, from a BGProcessingTask:
+// Data at rest, inside your BGProcessingTask launch handler (`task` is the BGProcessingTask):
 let migrator = RewrapMigrator(store: myRecordStore, protector: RecordProtector(keyring: deviceKeyring))
 let window = Task { try await migrator.runWindow(policy: policy, budget: 200) }
 task.expirationHandler = { window.cancel() }
+// ...await `window.value`, then call task.setTaskCompleted(success:).
 ```
 
 ## Verification
 
-- `swift build -Xswiftc -warnings-as-errors` and `swift test -Xswiftc -warnings-as-errors` on a clean tree: **82 tests, 0 failures** (77 in `CryptoAgilityTests`, 5 in `CryptoAgilityUITests`). Run locally with Xcode 27.2 / Swift 6.4.2 on macOS 27.2.
+- `swift build -Xswiftc -warnings-as-errors` and `swift test -Xswiftc -warnings-as-errors` on a clean tree: **89 tests, 0 failures** (81 in `CryptoAgilityTests`, 8 in `CryptoAgilityUITests`). Run locally with Xcode 27.2 / Swift 6.4.2 on macOS 27.2.
 - `xcodebuild -scheme CryptoAgility-Package -destination 'generic/platform=iOS Simulator' build` succeeds.
-- CI: [GitHub Actions](https://github.com/rajatslakhina/crypto-agile-pq-key-exchange-kit/actions) runs two jobs on `macos-26` (Xcode 26.6, Swift 6.3.3) for every push to `main`: `swift build` + `swift test` with warnings as errors (the full 82 tests), and an `xcodebuild` build for the iOS Simulator.
+- CI: [GitHub Actions](https://github.com/rajatslakhina/crypto-agile-pq-key-exchange-kit/actions) runs two jobs on `macos-26` (Xcode 26.6, Swift 6.3.3) for every push to `main` and every pull request: `swift build` + `swift test` with warnings as errors (the full 89 tests), and an `xcodebuild` build for the iOS Simulator.
 
 ## License
 

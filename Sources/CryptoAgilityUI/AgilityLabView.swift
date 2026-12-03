@@ -11,6 +11,8 @@ public final class AgilityLab {
     public private(set) var migration = MigrationSnapshot()
     public private(set) var lastReport: MigrationReport?
     public private(set) var isWorking = false
+    /// True once every screen's data has been computed.
+    public private(set) var isPrepared = false
     public private(set) var failure: String?
 
     public let configuration: LabConfiguration
@@ -28,6 +30,7 @@ public final class AgilityLab {
             negotiation = try await scenario.negotiationRows()
             attacks = try await scenario.attackRows()
             migration = try await scenario.migrationSnapshot()
+            isPrepared = true
         } catch {
             failure = LabScenario.describe(error)
         }
@@ -101,24 +104,28 @@ public struct AgilityLabView: View {
     @State private var lab: AgilityLab
     @State private var tab: LabTab
     private let autoRunWindows: Int
+    private let scrollTarget: String?
 
     /// - Parameters:
     ///   - configuration: Compiled-in settings owned by the host app.
     ///   - initialTab: Tab to open on launch.
     ///   - autoRunWindows: Background windows to run on appear (for screenshots).
-    public init(configuration: LabConfiguration, initialTab: LabTab = .negotiation, autoRunWindows: Int = 0) {
+    ///   - scrollTarget: A row id (`LabRow.id`) to scroll to once data is ready,
+    ///     so a screenshot can show the end of a list.
+    public init(configuration: LabConfiguration, initialTab: LabTab = .negotiation, autoRunWindows: Int = 0, scrollTarget: String? = nil) {
         _lab = State(initialValue: AgilityLab(configuration: configuration))
         _tab = State(initialValue: initialTab)
         self.autoRunWindows = max(0, autoRunWindows)
+        self.scrollTarget = scrollTarget
     }
 
     public var body: some View {
         TabView(selection: $tab) {
             Tab("Negotiate", systemImage: "arrow.left.arrow.right", value: LabTab.negotiation) {
-                NavigationStack { negotiationList.navigationTitle("Suite negotiation").navigationBarTitleDisplayModeInline() }
+                NavigationStack { scrolling(negotiationList).navigationTitle("Suite negotiation").navigationBarTitleDisplayModeInline() }
             }
             Tab("Attacks", systemImage: "shield.lefthalf.filled", value: LabTab.attacks) {
-                NavigationStack { attackList.navigationTitle("Attacks").navigationBarTitleDisplayModeInline() }
+                NavigationStack { scrolling(attackList).navigationTitle("Attacks").navigationBarTitleDisplayModeInline() }
             }
             Tab("Re-wrap", systemImage: "key.horizontal", value: LabTab.rewrap) {
                 NavigationStack { rewrapList.navigationTitle("Data at rest").navigationBarTitleDisplayModeInline() }
@@ -127,6 +134,15 @@ public struct AgilityLabView: View {
         .task {
             await lab.prepare()
             for _ in 0..<autoRunWindows { await lab.runWindow() }
+        }
+    }
+
+    /// Scrolls `content` to `scrollTarget` once the lab has its data.
+    private func scrolling(_ content: some View) -> some View {
+        ScrollViewReader { proxy in
+            content.onChange(of: lab.isPrepared) { _, prepared in
+                if prepared, let scrollTarget { proxy.scrollTo(scrollTarget, anchor: .bottom) }
+            }
         }
     }
 
@@ -219,11 +235,17 @@ public struct AgilityLabView: View {
     private var rewrapList: some View {
         List {
             Section {
-                Text("\(lab.migration.total) notes were written under classical X25519, then manifest #3 killed it. Each background window re-seals up to \(lab.configuration.windowBudget) note keys under X-Wing.")
+                Text("\(lab.migration.total) notes were written under classical X25519, then manifest #3 killed it. Each background window re-seals up to \(max(0, lab.configuration.windowBudget)) note keys under X-Wing.")
                     .font(.footnote).foregroundStyle(.secondary)
             }
             Section("Progress") {
                 ProgressView(value: Double(lab.migration.onHybrid), total: Double(max(1, lab.migration.total)))
+                Button {
+                    Task { await lab.runWindow() }
+                } label: {
+                    Label("Run one background window", systemImage: "play.fill")
+                }
+                .disabled(lab.isWorking || lab.migration.total == 0)
                 LabeledContent("On X-Wing hybrid", value: "\(lab.migration.onHybrid)")
                 LabeledContent("Still on classical", value: "\(lab.migration.onClassical)")
                 LabeledContent("Windows run", value: "\(lab.migration.windowsRun)")
@@ -241,14 +263,6 @@ public struct AgilityLabView: View {
                     LabeledContent("Remaining", value: "\(report.remaining)")
                     LabeledContent("Stopped because", value: Self.reason(report.stopReason))
                 }
-            }
-            Section {
-                Button {
-                    Task { await lab.runWindow() }
-                } label: {
-                    Label("Run one background window", systemImage: "play.fill")
-                }
-                .disabled(lab.isWorking || lab.migration.total == 0)
             }
         }
         .compactSectionSpacing()

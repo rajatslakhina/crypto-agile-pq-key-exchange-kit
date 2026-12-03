@@ -105,7 +105,13 @@ public actor RewrapMigrator {
                         continue
                     }
                 }
-                try await store.discardPendingWrap(for: id)
+                do {
+                    try await store.discardPendingWrap(for: id)
+                } catch {
+                    report.failures[id] = .storeFailed(recordID: id)
+                    report.remaining += 1
+                    continue
+                }
                 report.discardedPending += 1
                 record.pendingWrap = nil
             }

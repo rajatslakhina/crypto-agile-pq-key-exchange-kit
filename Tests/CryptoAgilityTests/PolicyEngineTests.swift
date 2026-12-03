@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import Synchronization
 import XCTest
 @testable import CryptoAgility
 
@@ -206,13 +207,72 @@ final class PolicyEngineTests: XCTestCase {
         await assertThrowsAsync(.manifestRollback(current: 3, offered: 2)) { try await relaunched.accept(self.signer.sign(manifest(2, [(classical, .active)]))) }
     }
 
-    func testStoredStateSignedByAnUnpinnedIdentityIsDiscarded() async throws {
+    func testStoredManifestFromAnUnpinnedIdentityIsNotUsedButItsRatchetsStillApply() async throws {
         let rogue = try ManifestSigner()
-        let store = InMemoryPolicyStateStore(PolicyState(manifest: try rogue.sign(manifest(9, [(classical, .active)])), tombstones: [], floor: .classical))
-        let e = try engine(store: store)
+        let stored = PolicyState(manifest: try rogue.sign(manifest(9, [(classical, .active)])), tombstones: [classical], floor: .hybridPostQuantum, highestSequence: 9)
+        let store = InMemoryPolicyStateStore(stored)
+        let e = try engine(baseline: manifest(1, [(hybrid, .active), (classical, .active)]), store: store)
         let sequence = await e.currentManifest.sequence
-        XCTAssertEqual(sequence, 1)
-        XCTAssertEqual(try store.load()?.manifest.payload, try signer.sign(m1).payload)
+        XCTAssertEqual(sequence, 1, "the unverifiable manifest is not used")
+        let ranking = await e.effectivePolicy().ranking
+        XCTAssertEqual(ranking, [hybrid], "but tombstones and floor only tighten, so they are kept")
+        let highest = await e.highestSequence
+        XCTAssertEqual(highest, 9)
+    }
+
+    /// The scenario the ratchets exist for: a kill and a floor raise are accepted under
+    /// anchor A, then a later build pins only anchor B. Nothing may come undone.
+    func testRatchetsAndRollbackProtectionSurviveDroppingTheOldAnchor() async throws {
+        let store = InMemoryPolicyStateStore()
+        let first = try engine(store: store)
+        _ = try await first.accept(signer.sign(manifest(5, floor: .hybridPostQuantum, [(hybrid, .active), (classical, .killed)])))
+
+        let next = try ManifestSigner()
+        let clock = self.clock!
+        let relaunched = try PolicyEngine(
+            trustAnchors: [try next.trustAnchor()],
+            baseline: try next.sign(manifest(2, [(classical, .active), (hybrid, .active)])),
+            compiledFloor: .classical,
+            store: store,
+            clock: { clock.now }
+        )
+        let tombstones = await relaunched.tombstones
+        XCTAssertEqual(tombstones, [classical])
+        let floor = await relaunched.effectiveFloor
+        XCTAssertEqual(floor, .hybridPostQuantum)
+        let ranking = await relaunched.effectivePolicy().ranking
+        XCTAssertEqual(ranking, [hybrid])
+        await assertThrowsAsync(.manifestRollback(current: 5, offered: 4)) { try await relaunched.accept(next.sign(manifest(4, [(hybrid, .active)]))) }
+        let outcome = try await relaunched.accept(next.sign(manifest(6, floor: .hybridPostQuantum, [(hybrid, .active)])))
+        XCTAssertEqual(outcome, .applied(sequence: 6, ignored: []))
+    }
+
+    func testAStoreThatFailsToLoadFailsInitialisationInsteadOfBeingOverwritten() throws {
+        final class UnreadableStore: PolicyStateStore {
+            let saves = Mutex(0)
+            func load() throws -> PolicyState? { throw CocoaError(.fileReadUnknown) }
+            func save(_ state: PolicyState) throws { saves.withLock { $0 += 1 } }
+        }
+        let store = UnreadableStore()
+        XCTAssertThrowsError(try engine(store: store))
+        XCTAssertEqual(store.saves.withLock { $0 }, 0)
+    }
+
+    func testStateWrittenBeforeHighestSequenceExistedStillDecodes() throws {
+        let signed = try signer.sign(m1)
+        let legacy: [String: Any] = [
+            "manifest": [
+                "payload": signed.payload.base64EncodedString(),
+                "classicalSignature": signed.classicalSignature.base64EncodedString(),
+                "postQuantumSignature": signed.postQuantumSignature.base64EncodedString(),
+            ],
+            "tombstones": [classical.rawValue],
+            "floor": "classical",
+        ]
+        let data = try JSONSerialization.data(withJSONObject: legacy)
+        let decoded = try JSONDecoder().decode(PolicyState.self, from: data)
+        XCTAssertEqual(decoded.highestSequence, 0)
+        XCTAssertEqual(decoded.tombstones, [classical])
     }
 
     func testNewerCompiledBaselineWinsButStoredRatchetsSurvive() async throws {

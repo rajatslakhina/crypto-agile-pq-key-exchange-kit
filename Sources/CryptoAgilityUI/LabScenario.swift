@@ -7,8 +7,9 @@ public struct LabConfiguration: Sendable, Equatable {
     /// The weakest class this build will ever use, whatever a manifest says.
     public var compiledFloor: SecurityClass
     /// How many stored records to create under the classical suite before the kill.
+    /// The initializer clamps negatives to zero, and so does every use site.
     public var recordCount: Int
-    /// Work units per simulated background window.
+    /// Work units per simulated background window. Negative values act as zero.
     public var windowBudget: Int
 
     public init(compiledFloor: SecurityClass = .classical, recordCount: Int = 120, windowBudget: Int = 40) {
@@ -86,6 +87,11 @@ public actor LabScenario {
     private var serverPolicies: [EffectivePolicy] = []
     private var currentPolicies: [EffectivePolicy] = []
     private var legacyPolicies: [EffectivePolicy] = []
+    // Each one-time step is memoised as a Task, so concurrent callers await the
+    // same work instead of passing a check, suspending, and repeating it.
+    private var preparation: Task<Void, Error>?
+    private var seeding: Task<Void, Error>?
+    private var attacks: Task<[LabRow], Error>?
     private var originalContent: [String: Data] = [:]
     private var originalPlaintext: [String: Data] = [:]
     private var windowsRun = 0
@@ -155,7 +161,17 @@ public actor LabScenario {
     }
 
     private func preparePolicies() async throws {
-        guard serverPolicies.isEmpty else { return }
+        let task: Task<Void, Error>
+        if let existing = preparation {
+            task = existing
+        } else {
+            task = Task { try await self.performPreparation() }
+            preparation = task
+        }
+        try await task.value
+    }
+
+    private func performPreparation() async throws {
         serverPolicies = try await walk(registry: .standard, floor: .classical)
         currentPolicies = try await walk(registry: .standard, floor: configuration.compiledFloor)
         legacyPolicies = try await walk(registry: legacyRegistry, floor: .classical)
@@ -211,7 +227,20 @@ public actor LabScenario {
 
     // MARK: - Attacks
 
+    /// Computed once; later calls return the same rows. (Running the attacks twice
+    /// would replay manifest #4 against an engine that already applied it.)
     public func attackRows() async throws -> [LabRow] {
+        let task: Task<[LabRow], Error>
+        if let existing = attacks {
+            task = existing
+        } else {
+            task = Task { try await self.performAttacks() }
+            attacks = task
+        }
+        return try await task.value
+    }
+
+    private func performAttacks() async throws -> [LabRow] {
         try await preparePolicies()
         guard serverPolicies.count > 1, currentPolicies.count > 1 else { return [] }
         let senderOn2 = currentPolicies[1]
@@ -321,9 +350,20 @@ public actor LabScenario {
 
     /// Creates the configured number of records under manifest #1 (classical only).
     public func seedRecords() async throws {
+        let task: Task<Void, Error>
+        if let existing = seeding {
+            task = existing
+        } else {
+            task = Task { try await self.performSeeding() }
+            seeding = task
+        }
+        try await task.value
+    }
+
+    private func performSeeding() async throws {
         try await preparePolicies()
-        guard originalContent.isEmpty, let classicalEra = currentPolicies.first else { return }
-        for index in 0..<configuration.recordCount {
+        guard let classicalEra = currentPolicies.first else { return }
+        for index in 0..<max(0, configuration.recordCount) {
             let digits = String(index)
             let id = "note-" + String(repeating: "0", count: max(0, 4 - digits.count)) + digits
             let plaintext = Data("Private note \(index)".utf8)

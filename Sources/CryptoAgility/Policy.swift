@@ -74,11 +74,27 @@ public struct PolicyState: Codable, Sendable, Equatable {
     public var tombstones: Set<SuiteID>
     /// The highest `minimumClass` any accepted manifest has ever declared.
     public var floor: SecurityClass
+    /// The highest manifest sequence this device has ever accepted. Kept separately
+    /// from `manifest` so rollback protection survives even if the stored manifest
+    /// can no longer be verified (for example after its signing anchor is retired).
+    public var highestSequence: UInt64
 
-    public init(manifest: SignedManifest, tombstones: Set<SuiteID>, floor: SecurityClass) {
+    public init(manifest: SignedManifest, tombstones: Set<SuiteID>, floor: SecurityClass, highestSequence: UInt64 = 0) {
         self.manifest = manifest
         self.tombstones = tombstones
         self.floor = floor
+        self.highestSequence = highestSequence
+    }
+
+    private enum CodingKeys: String, CodingKey { case manifest, tombstones, floor, highestSequence }
+
+    /// State persisted by v1.0–v1.2 has no `highestSequence`; it decodes as 0.
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        manifest = try container.decode(SignedManifest.self, forKey: .manifest)
+        tombstones = try container.decode(Set<SuiteID>.self, forKey: .tombstones)
+        floor = try container.decode(SecurityClass.self, forKey: .floor)
+        highestSequence = try container.decodeIfPresent(UInt64.self, forKey: .highestSequence) ?? 0
     }
 }
 
@@ -149,8 +165,11 @@ public actor PolicyEngine {
     ///     evaluates as stale and therefore strict.
     ///   - compiledFloor: The weakest class this build will ever use, whatever any
     ///     manifest says.
-    ///   - store: Where state survives relaunches. A stored state that fails
-    ///     signature verification or can't be loaded is discarded.
+    ///   - store: Where state survives relaunches. The stored ratchets (tombstones,
+    ///     floor, highest sequence) are always kept, because they can only tighten
+    ///     policy. The stored *manifest* is used only if it still verifies against
+    ///     `trustAnchors`; otherwise the baseline is used. If the store throws on
+    ///     load, initialisation throws rather than overwrite state it couldn't read.
     public init(
         trustAnchors: [ManifestTrustAnchor],
         baseline: SignedManifest,
@@ -164,18 +183,23 @@ public actor PolicyEngine {
         var chosenState = PolicyState(
             manifest: baseline,
             tombstones: Self.kills(in: baselineManifest),
-            floor: baselineManifest.minimumClass
+            floor: baselineManifest.minimumClass,
+            highestSequence: baselineManifest.sequence
         )
         var chosenManifest = baselineManifest
 
-        if let stored = try? store.load(),
-           let storedManifest = try? Self.verifiedDecode(stored.manifest, anchors: trustAnchors)
-        {
+        if let stored = try store.load() {
+            // Ratchets only tighten, so they are merged whether or not the stored
+            // manifest still verifies.
             chosenState.tombstones.formUnion(stored.tombstones)
             chosenState.floor = max(chosenState.floor, stored.floor)
-            if storedManifest.sequence >= baselineManifest.sequence {
-                chosenState.manifest = stored.manifest
-                chosenManifest = storedManifest
+            chosenState.highestSequence = max(chosenState.highestSequence, stored.highestSequence)
+            if let storedManifest = try? Self.verifiedDecode(stored.manifest, anchors: trustAnchors) {
+                chosenState.highestSequence = max(chosenState.highestSequence, storedManifest.sequence)
+                if storedManifest.sequence >= baselineManifest.sequence {
+                    chosenState.manifest = stored.manifest
+                    chosenManifest = storedManifest
+                }
             }
         }
 
@@ -193,6 +217,7 @@ public actor PolicyEngine {
 
     public var currentManifest: SuiteManifest { current }
     public var tombstones: Set<SuiteID> { state.tombstones }
+    public var highestSequence: UInt64 { state.highestSequence }
     public var effectiveFloor: SecurityClass { max(compiledFloor, state.floor) }
 
     public func effectivePolicy() -> EffectivePolicy {
@@ -218,6 +243,11 @@ public actor PolicyEngine {
             }
             return .alreadyCurrent
         }
+        // The device may have seen a higher sequence whose manifest it can no longer
+        // verify (see `init`); anything at or below it is still a rollback.
+        if offered.sequence <= state.highestSequence {
+            throw CryptoAgilityError.manifestRollback(current: state.highestSequence, offered: offered.sequence)
+        }
 
         let now = clock()
         guard offered.expiresAt > offered.issuedAt else { throw CryptoAgilityError.manifestMalformed }
@@ -237,7 +267,8 @@ public actor PolicyEngine {
         let next = PolicyState(
             manifest: signed,
             tombstones: state.tombstones.union(Self.kills(in: offered)),
-            floor: max(state.floor, offered.minimumClass)
+            floor: max(state.floor, offered.minimumClass),
+            highestSequence: offered.sequence
         )
         // Persist first: if saving fails, memory and disk still agree on the old state.
         try store.save(next)
