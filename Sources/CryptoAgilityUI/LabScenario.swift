@@ -281,9 +281,27 @@ public actor LabScenario {
         return try await task.value
     }
 
+    /// The manifest attacks run against a second device that has also applied #1–#3,
+    /// so the device whose records the Re-wrap tab migrates is never touched by them.
+    private func attackedDevice() async throws -> PolicyEngine {
+        let now = self.now
+        let engine = try PolicyEngine(
+            trustAnchors: [try signer.trustAnchor()],
+            baseline: manifests[0],
+            compiledFloor: configuration.compiledFloor,
+            store: InMemoryPolicyStateStore(),
+            clock: { now }
+        )
+        for manifest in manifests.dropFirst() {
+            _ = try await engine.accept(manifest)
+        }
+        return engine
+    }
+
     private func performAttacks() async throws -> [LabRow] {
         try await preparePolicies()
         guard serverPolicies.count > 1, currentPolicies.count > 1 else { return [] }
+        let device = try await attackedDevice()
         let senderOn2 = currentPolicies[1]
         let serverOn2 = serverPolicies[1]
         var rows: [LabRow] = []
@@ -322,12 +340,12 @@ public actor LabScenario {
         ))
 
         // 4. Replay manifest #2 after #3.
-        rows.append(await manifestAttempt(id: "rollback", section: Self.manifestSection, title: "Replay manifest #2 after #3", manifest: manifests[1]))
+        rows.append(await manifestAttempt(on: device, id: "rollback", section: Self.manifestSection, title: "Replay manifest #2 after #3", manifest: manifests[1]))
 
         // 5. A validly signed #4 that tries to revive classical and lower the floor.
         do {
-            let outcome = try await clientEngine.accept(revival)
-            let policy = await clientEngine.effectivePolicy()
+            let outcome = try await device.accept(revival)
+            let policy = await device.effectivePolicy()
             if case .applied(_, let ignored) = outcome, !ignored.isEmpty, !policy.permits(Self.classical) {
                 rows.append(LabRow(
                     id: "revive", section: Self.manifestSection, title: "Signed #4 revives classical, lowers floor",
@@ -350,16 +368,19 @@ public actor LabScenario {
         let genuine = try signer.sign(next)
         let forgedBySomeoneElse = try attacker.sign(next)
         rows.append(await manifestAttempt(
+            on: device,
             id: "forge-pq", section: Self.manifestSection, title: "Valid Ed25519, forged ML-DSA-65",
             manifest: SignedManifest(payload: genuine.payload, classicalSignature: genuine.classicalSignature, postQuantumSignature: forgedBySomeoneElse.postQuantumSignature)
         ))
         rows.append(await manifestAttempt(
+            on: device,
             id: "forge-classical", section: Self.manifestSection, title: "Valid ML-DSA-65, forged Ed25519",
             manifest: SignedManifest(payload: genuine.payload, classicalSignature: forgedBySomeoneElse.classicalSignature, postQuantumSignature: genuine.postQuantumSignature)
         ))
         var tampered = genuine.payload
         tampered.append(contentsOf: Data(" ".utf8))
         rows.append(await manifestAttempt(
+            on: device,
             id: "tamper", section: Self.manifestSection, title: "Manifest payload edited after signing",
             manifest: SignedManifest(payload: tampered, classicalSignature: genuine.classicalSignature, postQuantumSignature: genuine.postQuantumSignature)
         ))
@@ -378,9 +399,9 @@ public actor LabScenario {
         }
     }
 
-    private func manifestAttempt(id: String, section: String, title: String, manifest: SignedManifest) async -> LabRow {
+    private func manifestAttempt(on engine: PolicyEngine, id: String, section: String, title: String, manifest: SignedManifest) async -> LabRow {
         do {
-            _ = try await clientEngine.accept(manifest)
+            _ = try await engine.accept(manifest)
             return LabRow(id: id, section: section, title: title, detail: "Accepted", verdict: .delivered)
         } catch {
             return LabRow(id: id, section: section, title: title, detail: Self.describe(error), verdict: .blocked)
@@ -456,7 +477,7 @@ public actor LabScenario {
             }
         }
         let inputs = await clientEngine.migrationInputs()
-        snapshot.retirable = try await migrator.retirableSuites(policy: inputs.policy, killed: inputs.killed).sorted()
+        snapshot.retirable = try await migrator.retirableSuites(inputs).sorted()
         snapshot.killed = inputs.killed.sorted()
         snapshot.windowsRun = windowsRun
         return snapshot

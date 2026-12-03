@@ -68,12 +68,11 @@ final class LabScenarioTests: XCTestCase {
         XCTAssertEqual(end.retirable, [X25519ClassicalSuite.id])
         XCTAssertEqual(end.killed, [X25519ClassicalSuite.id], "manifest #3's signed kill is what the migrator gets")
 
-        // The attacks apply signed manifest #4, which lists classical as active again.
-        // The revival is ignored for policy, but #4 no longer lists the kill, so the
-        // migrator no longer gets it (documented); classical stays retirable via the floor.
+        // The attacks (including signed #4's revival) run on a separate device, so the
+        // device under migration keeps manifest #3's signed kill.
         _ = try await scenario.attackRows()
         let afterAttacks = try await scenario.migrationSnapshot()
-        XCTAssertEqual(afterAttacks.killed, [])
+        XCTAssertEqual(afterAttacks.killed, [X25519ClassicalSuite.id])
         XCTAssertEqual(afterAttacks.retirable, [X25519ClassicalSuite.id])
     }
 

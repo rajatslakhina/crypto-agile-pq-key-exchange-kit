@@ -486,4 +486,30 @@ final class RewrapMigratorTests: XCTestCase {
         let record = await store.record("r0")
         XCTAssertEqual(record?.wrap.suite, classical)
     }
+
+    /// A stored floor raised above the signed one never marks a key safe to destroy
+    /// through the signed-inputs form, even though no tamper flag fires.
+    func testPlantedStoredFloorNeverMarksAKeySafeToDestroy() async throws {
+        let signer = try ManifestSigner()
+        let clock = TestClock()
+        let current = try signer.sign(manifest(2, [(hybrid, .active), (classical, .deprecated(sunset: .distantPast))]))
+        let planted = InMemoryPolicyStateStore(PolicyState(manifest: current, tombstones: [], floor: .hybridPostQuantum, highestSequence: 2))
+        let engine = try PolicyEngine(
+            trustAnchors: [try signer.trustAnchor()],
+            baseline: try signer.sign(manifest(1, [(hybrid, .active), (classical, .active)])),
+            compiledFloor: .classical,
+            store: planted,
+            clock: { clock.now }
+        )
+        let flagged = await engine.ratchetsOverrideManifest
+        XCTAssertFalse(flagged, "classical is already out of the ranking, so the planted floor changes nothing visible")
+        let inputs = await engine.migrationInputs()
+        XCTAssertEqual(inputs.signedFloor, .classical)
+
+        let migrator = RewrapMigrator(store: InMemoryRecordStore(), protector: protector)
+        let signedOnly = try await migrator.retirableSuites(inputs)
+        XCTAssertEqual(signedOnly, [])
+        let viaStoredFloor = try await migrator.retirableSuites(policy: inputs.policy, killed: inputs.killed)
+        XCTAssertEqual(viaStoredFloor, [classical], "the policy-based form reads the stored floor, as documented")
+    }
 }

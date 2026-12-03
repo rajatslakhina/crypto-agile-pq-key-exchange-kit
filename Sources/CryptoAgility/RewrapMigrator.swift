@@ -217,12 +217,26 @@ public actor RewrapMigrator {
     /// `KeyBundle`), check those separately. Never pass raw `tombstones` as `killed`:
     /// stored tombstones aren't signed, and a planted one would mark a live key as
     /// safe to destroy.
+    ///
+    /// This form retires below `policy.floor`, which includes the stored (unsigned)
+    /// floor; prefer ``retirableSuites(_:)``, which uses only signed inputs.
     public func retirableSuites(policy: EffectivePolicy, killed: Set<SuiteID> = []) async throws -> Set<SuiteID> {
+        try await retirable(policy: policy, killed: killed, floor: policy.floor)
+    }
+
+    /// The same check using only signed inputs from ``PolicyEngine/migrationInputs()``:
+    /// signed kills and the signed floor. A tombstone or floor planted in stored state
+    /// can never make a key look safe to destroy through this form.
+    public func retirableSuites(_ inputs: MigrationInputs) async throws -> Set<SuiteID> {
+        try await retirable(policy: inputs.policy, killed: inputs.killed, floor: inputs.signedFloor)
+    }
+
+    private func retirable(policy: EffectivePolicy, killed: Set<SuiteID>, floor: SecurityClass) async throws -> Set<SuiteID> {
         var candidates = protector.keyring.suites.filter { id in
             guard !policy.permits(id) else { return false }
             if killed.contains(id) { return true }
             guard let suite = protector.registry.suite(id) else { return false }
-            return suite.securityClass < policy.floor
+            return suite.securityClass < floor
         }
         for id in try await store.recordIDs() {
             guard let record = try await store.record(id) else { continue }

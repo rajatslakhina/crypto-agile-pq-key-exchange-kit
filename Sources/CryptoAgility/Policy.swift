@@ -168,8 +168,8 @@ public actor PolicyEngine {
     ///   - compiledFloor: The weakest class this build will ever use, whatever any
     ///     manifest says.
     ///   - store: Where state survives relaunches. The stored ratchets (tombstones,
-    ///     floor, highest sequence) are always kept: they can't revive a kill or lower
-    ///     the floor, but they are unsigned, so tampering can remove suites or freeze
+    ///     floor, highest sequence) are always kept: *adding* to them can't loosen
+    ///     policy, but they are unsigned, so tampering can remove suites or freeze
     ///     updates (see `ratchetsOverrideManifest`, `hasUnusablePolicy` and
     ///     `hasUnverifiedHighWater`). The stored *manifest* is used only if it still verifies against
     ///     `trustAnchors`; otherwise the baseline is used. If the store throws on
@@ -193,9 +193,10 @@ public actor PolicyEngine {
         var chosenManifest = baselineManifest
 
         if let stored = try store.load() {
-            // Ratchets can't revive a kill or lower the floor, so they are merged
-            // whether or not the stored manifest still verifies. Tampering with them
-            // is detected by the flags below, not prevented.
+            // Adding to the ratchets can't loosen policy, so they are merged whether
+            // or not the stored manifest still verifies. Tampering with them is
+            // detected by the flags below, not prevented; deleting them is not
+            // detected (see the README's Limits).
             chosenState.tombstones.formUnion(stored.tombstones)
             chosenState.floor = max(chosenState.floor, stored.floor)
             chosenState.highestSequence = max(chosenState.highestSequence, stored.highestSequence)
@@ -207,9 +208,11 @@ public actor PolicyEngine {
                 }
             }
         }
-        // The verified manifest's own kills are always tombstoned, so a tombstone
-        // deleted from stored state heals on the next launch.
+        // The verified manifest's own kills and floor always apply, so a tombstone
+        // deleted from stored state, or a stored floor lowered below that manifest's,
+        // heals on the next launch.
         chosenState.tombstones.formUnion(Self.kills(in: chosenManifest))
+        chosenState.floor = max(chosenState.floor, chosenManifest.minimumClass)
 
         try store.save(chosenState)
 
@@ -307,16 +310,25 @@ public actor PolicyEngine {
     /// say; one deleted from stored state doesn't matter either, because `killed` never
     /// reads them.
     ///
-    /// The cost: for migration and key retirement a kill counts only while the
-    /// current manifest still lists it. If a later manifest drops the entry, or tries
-    /// to revive the suite (the revival is ignored for policy, but that manifest no
-    /// longer lists the kill), or a build that retired the signing anchor falls back
-    /// to an older baseline, the suite stays unusable (its tombstone still applies to
-    /// policy) but records on it are no longer moved off and its key is not reported
-    /// as retirable. ``MigrationReport/notPermitted`` shows those records. Servers
-    /// should therefore keep listing killed suites as killed.
+    /// `signedFloor` is the floor key retirement uses: the compiled floor or the
+    /// current manifest's `minimumClass`, whichever is stricter. It ignores the stored
+    /// floor for the same reason `killed` ignores stored tombstones.
+    ///
+    /// The cost: for migration and key retirement a kill or floor counts only while the
+    /// current manifest still asserts it. If a later manifest drops the entry, tries
+    /// to revive the suite or lower the floor (ignored for policy, but that manifest no
+    /// longer asserts them), or a build that retired the signing anchor falls back to
+    /// an older baseline, the suite stays unusable, but its records are no longer
+    /// moved *down* off it (they still move up) and its key is reported as retirable
+    /// only if it is below `signedFloor`. ``MigrationReport/notPermitted`` shows the
+    /// records left in place. Servers should therefore keep listing killed suites as
+    /// killed and keep the floor.
     public func migrationInputs() -> MigrationInputs {
-        MigrationInputs(policy: effectivePolicy(), killed: Self.kills(in: current))
+        MigrationInputs(
+            policy: effectivePolicy(),
+            killed: Self.kills(in: current),
+            signedFloor: max(compiledFloor, current.minimumClass)
+        )
     }
 
     /// Verifies, validates and (if newer) applies a manifest from the server.
@@ -384,4 +396,7 @@ public struct MigrationInputs: Sendable {
     public let policy: EffectivePolicy
     /// Suites the verified current manifest lists as killed. Pass as `killed:`.
     public let killed: Set<SuiteID>
+    /// The compiled floor or the verified current manifest's `minimumClass`, whichever
+    /// is stricter. ``RewrapMigrator/retirableSuites(_:)`` retires below this.
+    public let signedFloor: SecurityClass
 }

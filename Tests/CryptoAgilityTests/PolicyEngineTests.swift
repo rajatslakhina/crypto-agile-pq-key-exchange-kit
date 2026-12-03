@@ -504,4 +504,31 @@ final class PolicyEngineTests: XCTestCase {
         let persisted = try XCTUnwrap(try store.load())
         XCTAssertEqual(try ManifestCodec.decode(persisted.manifest.payload).sequence, 21)
     }
+
+    func testLoweredStoredFloorHealsToTheCurrentManifestsFloor() async throws {
+        let raised = try signer.sign(manifest(2, floor: .hybridPostQuantum, [(hybrid, .active)]))
+        let tampered = InMemoryPolicyStateStore(PolicyState(manifest: raised, tombstones: [], floor: .classical, highestSequence: 2))
+        let e = try engine(store: tampered)
+        let floor = await e.effectiveFloor
+        XCTAssertEqual(floor, .hybridPostQuantum)
+    }
+
+    /// Pins a documented, undetectable limit: deleting the ratchets while keeping a
+    /// current manifest whose loosenings were ignored lets those loosenings apply.
+    func testDeletingRatchetsLetsAnIgnoredRevivalTakeEffectUndetected() async throws {
+        let store = InMemoryPolicyStateStore()
+        let e = try engine(store: store)
+        _ = try await e.accept(signer.sign(manifest(2, floor: .hybridPostQuantum, [(hybrid, .active), (classical, .killed)])))
+        let revival = try signer.sign(manifest(3, [(hybrid, .active), (classical, .active)]))
+        _ = try await e.accept(revival)
+        let before = await e.effectivePolicy().ranking
+        XCTAssertEqual(before, [hybrid], "while the ratchets are intact the revival is ignored")
+
+        try store.save(PolicyState(manifest: revival, tombstones: [], floor: .classical, highestSequence: 3))
+        let relaunched = try engine(store: store)
+        let after = await relaunched.effectivePolicy().ranking
+        XCTAssertEqual(Set(after), [hybrid, classical])
+        let flags = await [relaunched.ratchetsOverrideManifest, relaunched.hasUnusablePolicy, relaunched.hasUnverifiedHighWater]
+        XCTAssertEqual(flags, [false, false, false], "no flag can see deleted ratchets (README Limits)")
+    }
 }
