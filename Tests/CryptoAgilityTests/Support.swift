@@ -189,3 +189,41 @@ func assertThrowsAsync<T>(
         XCTFail("Expected \(expected), got \(error)", file: file, line: line)
     }
 }
+
+/// Holds the first and the second `recordIDs()` call separately until each is
+/// opened, so a test can order a window and a retirement check precisely.
+actor TwoGateStore: RecordStore {
+    let inner: InMemoryRecordStore
+    private var calls = 0
+    private(set) var firstEntered = false
+    private(set) var secondEntered = false
+    private var gates: [Int: CheckedContinuation<Void, Never>] = [:]
+    private var opened: Set<Int> = []
+
+    init(inner: InMemoryRecordStore) { self.inner = inner }
+
+    func open(_ call: Int) {
+        opened.insert(call)
+        gates.removeValue(forKey: call)?.resume()
+    }
+
+    func recordIDs() async throws -> [String] {
+        calls += 1
+        let call = calls
+        if call == 1 { firstEntered = true }
+        if call == 2 { secondEntered = true }
+        if call <= 2, !opened.contains(call) {
+            await withCheckedContinuation { gates[call] = $0 }
+        }
+        return await inner.recordIDs()
+    }
+    func record(_ id: String) async throws -> ProtectedRecord? { await inner.record(id) }
+    func stagePendingWrap(_ wrap: WrappedKey, for id: String) async throws { await inner.stagePendingWrap(wrap, for: id) }
+    func commitPendingWrap(for id: String) async throws { await inner.commitPendingWrap(for: id) }
+    func discardPendingWrap(for id: String) async throws { await inner.discardPendingWrap(for: id) }
+}
+
+actor Flag {
+    private(set) var isSet = false
+    func set() { isSet = true }
+}

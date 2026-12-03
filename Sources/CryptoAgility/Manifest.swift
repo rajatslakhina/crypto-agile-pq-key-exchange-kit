@@ -13,8 +13,9 @@ public enum SuiteStatus: Codable, Sendable, Equatable {
     /// Still negotiable, always ranked below every active suite, and unusable from
     /// `sunset` on (or as soon as the manifest itself goes stale).
     case deprecated(sunset: Date)
-    /// Never negotiated again on this device. Kills are permanent: a later manifest
-    /// cannot revive the suite (see ``PolicyEngine``).
+    /// Never negotiated again on this device. Kills are permanent while the stored
+    /// ratchets are intact: a later manifest cannot revive the suite (see
+    /// ``PolicyEngine``).
     case killed
 
     // Same wire shape Swift synthesises for this enum (`{"active":{}}`,

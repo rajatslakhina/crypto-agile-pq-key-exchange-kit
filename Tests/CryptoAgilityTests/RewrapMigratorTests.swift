@@ -544,4 +544,32 @@ final class RewrapMigratorTests: XCTestCase {
         let overlapped = try await check.value
         XCTAssertEqual(overlapped, [], "the check overlapped a window, so it reports nothing")
     }
+
+    /// The case only the start guard covers: a window already running when the check
+    /// starts, which finishes before the check does. The window counter can't see it
+    /// (the window started before the check), so the check must bail out at the start.
+    func testWindowThatFinishesDuringARetirementCheckStillMakesItReportNothing() async throws {
+        let store = TwoGateStore(inner: InMemoryRecordStore())
+        let migrator = RewrapMigrator(store: store, protector: protector)
+        let afterKill = self.afterKill
+
+        let window = Task { try await migrator.runWindow(policy: afterKill, budget: 10) }
+        while !(await store.firstEntered) { await Task.yield() }
+
+        let checkDone = Flag()
+        let check = Task { () async throws -> Set<SuiteID> in
+            let result = try await migrator.retirableSuites(policy: afterKill, killed: [classical])
+            await checkDone.set()
+            return result
+        }
+        // Either the check bailed out at once, or (without the start guard) it is now
+        // scanning and held at the store.
+        while !(await checkDone.isSet), !(await store.secondEntered) { await Task.yield() }
+
+        await store.open(1)
+        _ = try await window.value
+        await store.open(2)
+        let result = try await check.value
+        XCTAssertEqual(result, [], "a window running when the check started makes it report nothing, even if it finished first")
+    }
 }

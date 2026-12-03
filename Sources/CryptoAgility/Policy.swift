@@ -8,7 +8,8 @@ import Synchronization
 /// A pure value, so negotiation and envelope code never touch mutable state.
 public struct EffectivePolicy: Sendable, Equatable {
     public let manifestSequence: UInt64
-    /// `max(compiled floor, highest manifest floor ever accepted)`.
+    /// `max(compiled floor, stored floor)`. The stored floor is unsigned (see
+    /// `PolicyEngine.ratchetsOverrideManifest`).
     public let floor: SecurityClass
     /// True once the manifest has expired. A stale manifest only ever tightens
     /// policy: deprecated suites stop being usable, active ones keep working.
@@ -70,9 +71,11 @@ public struct EffectivePolicy: Sendable, Equatable {
 /// two one-way ratchets.
 public struct PolicyState: Codable, Sendable, Equatable {
     public var manifest: SignedManifest
-    /// Every suite any accepted manifest has ever killed.
+    /// Suites recorded as killed: from accepted manifests, plus anything written to
+    /// stored state (unsigned).
     public var tombstones: Set<SuiteID>
-    /// The highest `minimumClass` any accepted manifest has ever declared.
+    /// The highest floor recorded in stored state (unsigned): normally the highest
+    /// `minimumClass` any accepted manifest declared.
     public var floor: SecurityClass
     /// The highest manifest sequence this device has ever accepted. Kept separately
     /// from `manifest` so rollback protection survives even if the stored manifest
@@ -127,7 +130,8 @@ public final class InMemoryPolicyStateStore: PolicyStateStore {
 ///   against one pinned ``ManifestTrustAnchor``.
 /// - Sequence numbers never go backwards (rollback), and a second, different
 ///   manifest with the current sequence is rejected (equivocation).
-/// - **Kills are permanent** and **the floor only rises**. A validly signed manifest
+/// - **Kills are permanent** and **the floor only rises** while the stored ratchets
+///   are intact (deleting them is undetectable; see the README's Limits). A validly signed manifest
 ///   that tries to revive a killed suite or lower the floor is still applied for
 ///   everything else, and the loosening is ignored and reported.
 /// - No method suspends, so concurrent callers are serialised by the actor without
