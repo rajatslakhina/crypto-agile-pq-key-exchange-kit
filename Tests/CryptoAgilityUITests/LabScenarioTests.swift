@@ -66,6 +66,15 @@ final class LabScenarioTests: XCTestCase {
         let end = try await scenario.migrationSnapshot()
         XCTAssertEqual([end.onHybrid, end.onClassical, end.pending, end.contentChanged, end.readable, end.windowsRun], [12, 0, 0, 0, 12, 3])
         XCTAssertEqual(end.retirable, [X25519ClassicalSuite.id])
+        XCTAssertEqual(end.killed, [X25519ClassicalSuite.id], "manifest #3's signed kill is what the migrator gets")
+
+        // The attacks apply signed manifest #4, which lists classical as active again.
+        // The revival is ignored for policy, but #4 no longer lists the kill, so the
+        // migrator no longer gets it (documented); classical stays retirable via the floor.
+        _ = try await scenario.attackRows()
+        let afterAttacks = try await scenario.migrationSnapshot()
+        XCTAssertEqual(afterAttacks.killed, [])
+        XCTAssertEqual(afterAttacks.retirable, [X25519ClassicalSuite.id])
     }
 
     func testCompiledHybridFloorMakesTheCurrentAppRefuseClassicalOnlyManifests() async throws {

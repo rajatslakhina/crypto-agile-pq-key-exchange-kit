@@ -207,6 +207,9 @@ public actor PolicyEngine {
                 }
             }
         }
+        // The verified manifest's own kills are always tombstoned, so a tombstone
+        // deleted from stored state heals on the next launch.
+        chosenState.tombstones.formUnion(Self.kills(in: chosenManifest))
 
         try store.save(chosenState)
 
@@ -298,15 +301,22 @@ public actor PolicyEngine {
     /// ``RewrapMigrator/retirableSuites(policy:killed:)`` check, read in one isolated
     /// step so no `accept` can land between the policy and the kills.
     ///
-    /// `killed` holds only kills the verified current manifest asserts (and this device
-    /// has tombstoned). Stored tombstones aren't signed, so a tombstone planted in
-    /// stored state never moves data down or makes a key look safe to destroy, whatever
-    /// the tamper flags say. The server rule that goes with it: keep listing a killed
-    /// suite as killed in later manifests. A suite dropped from the list stays unusable
-    /// (its tombstone still applies to policy) but is no longer a reason to move data
-    /// down or destroy its key.
+    /// `killed` is exactly the set of suites the verified current manifest lists as
+    /// killed. Stored tombstones aren't signed, so one planted in stored state never
+    /// moves data down or makes a key look safe to destroy, whatever the tamper flags
+    /// say; one deleted from stored state doesn't matter either, because `killed` never
+    /// reads them.
+    ///
+    /// The cost: for migration and key retirement a kill counts only while the
+    /// current manifest still lists it. If a later manifest drops the entry, or tries
+    /// to revive the suite (the revival is ignored for policy, but that manifest no
+    /// longer lists the kill), or a build that retired the signing anchor falls back
+    /// to an older baseline, the suite stays unusable (its tombstone still applies to
+    /// policy) but records on it are no longer moved off and its key is not reported
+    /// as retirable. ``MigrationReport/notPermitted`` shows those records. Servers
+    /// should therefore keep listing killed suites as killed.
     public func migrationInputs() -> MigrationInputs {
-        MigrationInputs(policy: effectivePolicy(), killed: state.tombstones.intersection(Self.kills(in: current)))
+        MigrationInputs(policy: effectivePolicy(), killed: Self.kills(in: current))
     }
 
     /// Verifies, validates and (if newer) applies a manifest from the server.

@@ -62,6 +62,8 @@ public struct MigrationSnapshot: Sendable, Equatable {
     /// Records that decrypt to their original plaintext.
     public var readable = 0
     public var retirable: [SuiteID] = []
+    /// The signed kills the migrator was given (`PolicyEngine.migrationInputs().killed`).
+    public var killed: [SuiteID] = []
     public var windowsRun = 0
 }
 
@@ -455,6 +457,7 @@ public actor LabScenario {
         }
         let inputs = await clientEngine.migrationInputs()
         snapshot.retirable = try await migrator.retirableSuites(policy: inputs.policy, killed: inputs.killed).sorted()
+        snapshot.killed = inputs.killed.sorted()
         snapshot.windowsRun = windowsRun
         return snapshot
     }

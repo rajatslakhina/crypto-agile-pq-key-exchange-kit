@@ -458,4 +458,32 @@ final class RewrapMigratorTests: XCTestCase {
         let moved = try report(try await migrator.runWindow(policy: afterSignedKill.policy, killed: afterSignedKill.killed, budget: 10))
         XCTAssertEqual(moved.rewrapped, 1)
     }
+
+    /// The reverse tampering: the stored manifest kills X-Wing but its tombstone was
+    /// deleted from stored state. No flag can see it (the `.killed` status already
+    /// excludes X-Wing), so the kill must come from the signed manifest itself.
+    func testDeletedTombstoneForASignedKillStillCountsAsKilled() async throws {
+        let signer = try ManifestSigner()
+        let clock = TestClock()
+        let killing = try signer.sign(manifest(2, [(hybrid, .killed), (classical, .active)]))
+        let tampered = InMemoryPolicyStateStore(PolicyState(manifest: killing, tombstones: [], floor: .classical, highestSequence: 2))
+        let engine = try PolicyEngine(
+            trustAnchors: [try signer.trustAnchor()],
+            baseline: try signer.sign(manifest(1, [(hybrid, .active), (classical, .active)])),
+            compiledFloor: .classical,
+            store: tampered,
+            clock: { clock.now }
+        )
+        let healed = await engine.tombstones
+        XCTAssertEqual(healed, [hybrid], "the verified manifest's kills are re-tombstoned on launch")
+        let inputs = await engine.migrationInputs()
+        XCTAssertEqual(inputs.killed, [hybrid])
+
+        let store = InMemoryRecordStore()
+        await store.insert(try protector.protect(Data("x".utf8), id: "r0", policy: afterKill))
+        let r = try report(try await RewrapMigrator(store: store, protector: protector).runWindow(policy: inputs.policy, killed: inputs.killed, budget: 10))
+        XCTAssertEqual([r.rewrapped, r.notPermitted], [1, 0])
+        let record = await store.record("r0")
+        XCTAssertEqual(record?.wrap.suite, classical)
+    }
 }
