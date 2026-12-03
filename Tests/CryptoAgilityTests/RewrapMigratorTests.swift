@@ -511,4 +511,22 @@ final class RewrapMigratorTests: XCTestCase {
         let viaStoredFloor = try await migrator.retirableSuites(policy: inputs.policy, killed: inputs.killed)
         XCTAssertEqual(viaStoredFloor, [classical], "the policy-based form reads the stored floor, as documented")
     }
+
+    /// A retirement check that raced a window could miss a record the window is
+    /// moving onto a suite, so the two never overlap on one migrator.
+    func testRetirementCheckNeverOverlapsARunningWindow() async throws {
+        let gated = GatedStore(inner: InMemoryRecordStore())
+        let migrator = RewrapMigrator(store: gated, protector: protector)
+        let afterKill = self.afterKill
+
+        let window = Task { try await migrator.runWindow(policy: afterKill, budget: 10) }
+        await gated.waitUntilEntered()
+        let during = try await migrator.retirableSuites(policy: afterKill, killed: [classical])
+        XCTAssertEqual(during, [], "nothing is reported safe to destroy while a window runs")
+
+        await gated.open()
+        _ = try await window.value
+        let after = try await migrator.retirableSuites(policy: afterKill, killed: [classical])
+        XCTAssertEqual(after, [classical])
+    }
 }

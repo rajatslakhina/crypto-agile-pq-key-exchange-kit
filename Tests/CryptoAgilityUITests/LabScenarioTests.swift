@@ -40,9 +40,9 @@ final class LabScenarioTests: XCTestCase {
             "downgrade": "downgrade detected",
             "rollback": "rollback rejected",
             "revive": "loosening(s) ignored",
-            "forge-pq": "both signatures are required",
-            "forge-classical": "both signatures are required",
-            "tamper": "both signatures are required",
+            "forge-pq": "Ed25519 and ML-DSA-65 must both verify",
+            "forge-classical": "Ed25519 and ML-DSA-65 must both verify",
+            "tamper": "Ed25519 and ML-DSA-65 must both verify",
         ]
         for (id, phrase) in expected {
             let detail = try row(rows, id).detail
@@ -194,5 +194,28 @@ final class LabScenarioTests: XCTestCase {
         let configuration = LabConfiguration(recordCount: -3, windowBudget: Int.min)
         XCTAssertEqual(configuration.recordCount, 0)
         XCTAssertEqual(configuration.windowBudget, 0)
+    }
+
+    func testFailedAttackRunIsRetriedNotCached() async throws {
+        let scenario = try LabScenario(configuration: LabConfiguration(recordCount: 1))
+        await scenario.injectAttackFailures(1)
+        let first = try? await scenario.attackRows()
+        XCTAssertNil(first)
+        let second = try await scenario.attackRows()
+        XCTAssertEqual(second.count, 8)
+        XCTAssertTrue(second.allSatisfy { $0.verdict == .blocked })
+        let runs = await scenario.completedAttackRuns
+        XCTAssertEqual(runs, 1)
+    }
+
+    func testFailedSeedingIsRetriedNotCached() async throws {
+        let scenario = try LabScenario(configuration: LabConfiguration(recordCount: 3))
+        await scenario.injectSeedingFailures(1)
+        let first = try? await scenario.migrationSnapshot()
+        XCTAssertNil(first)
+        let second = try await scenario.migrationSnapshot()
+        XCTAssertEqual(second.total, 3)
+        let passes = await scenario.seedingPasses
+        XCTAssertEqual(passes, 1, "only the successful pass counts")
     }
 }

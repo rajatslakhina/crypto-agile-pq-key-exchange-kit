@@ -106,6 +106,10 @@ public actor LabScenario {
     /// Test hook: the next N preparation attempts fail before doing any work.
     private var injectedPreparationFailures = 0
     func injectPreparationFailures(_ count: Int) { injectedPreparationFailures = max(0, count) }
+    private var injectedAttackFailures = 0
+    func injectAttackFailures(_ count: Int) { injectedAttackFailures = max(0, count) }
+    private var injectedSeedingFailures = 0
+    func injectSeedingFailures(_ count: Int) { injectedSeedingFailures = max(0, count) }
     /// How many preparation attempts have run to completion (tests assert 1).
     private(set) var completedPreparations = 0
     /// Test hook: how many attack runs completed.
@@ -312,6 +316,10 @@ public actor LabScenario {
 
     private func performAttacks() async throws -> [LabRow] {
         try await preparePolicies()
+        if injectedAttackFailures > 0 {
+            injectedAttackFailures -= 1
+            throw CryptoAgilityError.noAcceptableSuite
+        }
         guard serverPolicies.count > 1, currentPolicies.count > 1 else { return [] }
         let device = try await attackedDevice()
         let senderOn2 = currentPolicies[1]
@@ -450,6 +458,10 @@ public actor LabScenario {
         // Records are written under manifest #1 as the *server* evaluates it (classical
         // only), so seeding works whatever floor this build compiles in.
         guard let classicalEra = serverPolicies.first else { return }
+        if injectedSeedingFailures > 0 {
+            injectedSeedingFailures -= 1
+            throw CryptoAgilityError.noAcceptableSuite
+        }
         seedingPasses += 1
         for index in 0..<min(max(0, configuration.recordCount), LabConfiguration.maximumRecordCount) {
             let digits = String(index)
@@ -522,7 +534,7 @@ public actor LabScenario {
         case .decryptionFailed: return "decryption failed (transcript bound into HPKE)"
         case .downgradeDetected(let chosen, let expected): return "downgrade detected: \(shortName(chosen)) chosen, \(shortName(expected)) expected"
         case .manifestRollback(let current, let offered): return "rollback rejected (#\(offered) < #\(current))"
-        case .manifestSignatureInvalid: return "rejected: both signatures are required"
+        case .manifestSignatureInvalid: return "rejected: signature check failed (Ed25519 and ML-DSA-65 must both verify)"
         case .manifestMalformed: return "rejected: malformed manifest"
         case .manifestExpired: return "rejected: expired"
         case .manifestNotYetValid: return "rejected: not yet valid"

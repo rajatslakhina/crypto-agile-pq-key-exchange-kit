@@ -224,6 +224,8 @@ public actor RewrapMigrator {
         try await retirable(policy: policy, killed: killed, floor: policy.floor)
     }
 
+    /// Returns `[]` while a window is running on this migrator (see `retirable`).
+    ///
     /// The same check using only signed inputs from ``PolicyEngine/migrationInputs()``:
     /// signed kills and the signed floor. A tombstone or floor planted in stored state
     /// can never make a key look safe to destroy through this form.
@@ -231,7 +233,14 @@ public actor RewrapMigrator {
         try await retirable(policy: inputs.policy, killed: inputs.killed, floor: inputs.signedFloor)
     }
 
+    /// The check and a re-wrap window never overlap on one migrator: a scan racing a
+    /// window could miss a record the window is moving onto a suite. While a window
+    /// runs the check reports nothing (`[]`, i.e. nothing is safe to destroy yet), and
+    /// a window started during the check returns ``WindowResult/alreadyRunning``.
     private func retirable(policy: EffectivePolicy, killed: Set<SuiteID>, floor: SecurityClass) async throws -> Set<SuiteID> {
+        guard !isRunning else { return [] }
+        isRunning = true
+        defer { isRunning = false }
         var candidates = protector.keyring.suites.filter { id in
             guard !policy.permits(id) else { return false }
             if killed.contains(id) { return true }
